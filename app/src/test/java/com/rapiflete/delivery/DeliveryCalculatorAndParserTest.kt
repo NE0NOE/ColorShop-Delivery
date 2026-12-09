@@ -15,6 +15,7 @@ import com.rapiflete.delivery.model.SurchargeType
 import com.rapiflete.delivery.model.TransferBankType
 import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
+import com.rapiflete.delivery.model.defaultCatalogProducts
 import com.rapiflete.delivery.util.LocationParserAndFreezer
 import com.rapiflete.delivery.util.RoutingAndFareCalculator
 import org.junit.Assert.assertEquals
@@ -1258,5 +1259,58 @@ class DeliveryCalculatorAndParserTest {
             changeProvider = ChangeProvider.STORE
         )
         assertTrue(settlementNote.contains("depositas a tienda C$ 632 (Mercadería C$ 500 + Cambio tienda C$ 132)"))
+    }
+
+    @Test
+    fun `defaultCatalogProducts includes all ColorShop catalog prices without delivery`() {
+        val catalog = defaultCatalogProducts()
+        assertEquals(7, catalog.size)
+        val expected = listOf(
+            "Lentes" to 400.0,
+            "Lentes" to 500.0,
+            "Solución" to 320.0,
+            "Kit" to 700.0,
+            "Kit" to 800.0,
+            "Lágrimas" to 150.0,
+            "Estuche viaje" to 120.0
+        )
+        expected.forEachIndexed { idx, (name, price) ->
+            assertEquals(name, catalog[idx].name)
+            assertEquals(price, catalog[idx].price, 0.001)
+        }
+    }
+
+    @Test
+    fun `suggestQuickCashTenderAmounts adapts dynamically to realistic NIO and USD totals`() {
+        // Estuche 120 + envio 50 = 170 NIO -> [200, 500, 1000, 1500, 2000]
+        assertEquals(
+            listOf(200.0, 500.0, 1000.0, 1500.0, 2000.0),
+            RoutingAndFareCalculator.suggestQuickCashTenderAmounts(170.0, CashPaymentCurrency.NIO, "C$", 36.60)
+        )
+        // Lentes 400 + envio 60 = 460 NIO -> [500, 1000, 1500, 2000]
+        assertEquals(
+            listOf(500.0, 1000.0, 1500.0, 2000.0),
+            RoutingAndFareCalculator.suggestQuickCashTenderAmounts(460.0, CashPaymentCurrency.NIO, "C$", 36.60)
+        )
+        // Lentes 500 + envio 60 = 560 NIO -> [600, 1000, 1500, 2000]
+        assertEquals(
+            listOf(600.0, 1000.0, 1500.0, 2000.0),
+            RoutingAndFareCalculator.suggestQuickCashTenderAmounts(560.0, CashPaymentCurrency.NIO, "C$", 36.60)
+        )
+        // Kit 800 + envio 80 = 880 NIO -> [900, 1000, 1500, 2000]
+        assertEquals(
+            listOf(900.0, 1000.0, 1500.0, 2000.0),
+            RoutingAndFareCalculator.suggestQuickCashTenderAmounts(880.0, CashPaymentCurrency.NIO, "C$", 36.60)
+        )
+        // 460 NIO in USD @ 36.60 (~12.57 USD) -> [20, 30, 40, 50, 100]
+        assertEquals(
+            listOf(20.0, 30.0, 40.0, 50.0, 100.0),
+            RoutingAndFareCalculator.suggestQuickCashTenderAmounts(460.0, CashPaymentCurrency.USD, "C$", 36.60)
+        )
+        // 880 NIO in USD @ 36.60 (~24.04 USD) -> [30, 40, 50, 100]
+        assertEquals(
+            listOf(30.0, 40.0, 50.0, 100.0),
+            RoutingAndFareCalculator.suggestQuickCashTenderAmounts(880.0, CashPaymentCurrency.USD, "C$", 36.60)
+        )
     }
 }

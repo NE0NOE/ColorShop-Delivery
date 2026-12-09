@@ -253,6 +253,22 @@ data class CustomSurchargeRule(
     val value: Double = 15.0
 )
 
+data class CatalogProductPreset(
+    val id: String,
+    val name: String,
+    val price: Double
+)
+
+fun defaultCatalogProducts(): List<CatalogProductPreset> = listOf(
+    CatalogProductPreset("p_lentes_400", "Lentes", 400.0),
+    CatalogProductPreset("p_lentes_500", "Lentes", 500.0),
+    CatalogProductPreset("p_solucion", "Solución", 320.0),
+    CatalogProductPreset("p_kit_700", "Kit", 700.0),
+    CatalogProductPreset("p_kit_800", "Kit", 800.0),
+    CatalogProductPreset("p_lagrimas", "Lágrimas", 150.0),
+    CatalogProductPreset("p_estuche", "Estuche viaje", 120.0)
+)
+
 data class FrozenDestination(
     val coordinate: GeoCoordinate,
     val label: String,

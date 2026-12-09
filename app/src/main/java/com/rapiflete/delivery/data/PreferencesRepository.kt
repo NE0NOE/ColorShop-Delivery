@@ -3,6 +3,7 @@ package com.rapiflete.delivery.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.rapiflete.delivery.model.CashPaymentCurrency
+import com.rapiflete.delivery.model.CatalogProductPreset
 import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.CourierStatus
@@ -15,6 +16,7 @@ import com.rapiflete.delivery.model.ShareOutputFormat
 import com.rapiflete.delivery.model.SpecialZoneRule
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.SurchargeType
+import com.rapiflete.delivery.model.defaultCatalogProducts
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -232,6 +234,45 @@ class PreferencesRepository(context: Context) {
             )
         }
         prefs.edit().putString("zones_json", arr.toString()).apply()
+    }
+
+    fun loadCatalogProducts(): List<CatalogProductPreset> {
+        val raw = prefs.getString("catalog_products_json", null) ?: return defaultCatalogProducts()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<CatalogProductPreset>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val name = obj.optString("name").trim()
+                val price = obj.optDouble("price", 0.0)
+                if (name.isNotBlank() && price > 0.0) {
+                    list.add(
+                        CatalogProductPreset(
+                            id = obj.optString("id").ifBlank { "prod_$i" },
+                            name = name,
+                            price = price
+                        )
+                    )
+                }
+            }
+            if (list.isEmpty()) defaultCatalogProducts() else list
+        } catch (_: Exception) {
+            defaultCatalogProducts()
+        }
+    }
+
+    fun saveCatalogProducts(products: List<CatalogProductPreset>) {
+        val arr = JSONArray()
+        products.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("price", p.price)
+                }
+            )
+        }
+        prefs.edit().putString("catalog_products_json", arr.toString()).apply()
     }
 
     fun loadHistory(): List<SavedQuoteRecord> {

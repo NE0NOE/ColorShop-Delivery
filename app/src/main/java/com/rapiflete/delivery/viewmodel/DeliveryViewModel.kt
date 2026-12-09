@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rapiflete.delivery.data.PreferencesRepository
 import com.rapiflete.delivery.model.CashPaymentCurrency
+import com.rapiflete.delivery.model.CatalogProductPreset
 import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.CourierStatus
@@ -22,6 +23,7 @@ import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.TransferBankType
 import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
+import com.rapiflete.delivery.model.defaultCatalogProducts
 import com.rapiflete.delivery.util.LocationParserAndFreezer
 import com.rapiflete.delivery.util.RoutingAndFareCalculator
 import com.rapiflete.delivery.util.ZoneDetector
@@ -63,6 +65,7 @@ data class DeliveryUiState(
     val couriers: List<CourierDriver> = emptyList(),
     val selectedCourier: CourierDriver? = null,
     val zones: List<SpecialZoneRule> = emptyList(),
+    val catalogProducts: List<CatalogProductPreset> = defaultCatalogProducts(),
     val productAmount: Double = 0.0,
     val productAmountInput: String = "",
     val partialTransferAmount: Double = 0.0,
@@ -113,6 +116,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val savedHistory = repository.loadHistory()
         val savedCouriers = repository.loadCouriers()
         val savedZones = repository.loadZones()
+        val savedCatalog = repository.loadCatalogProducts()
 
         _uiState.update {
             it.copy(
@@ -124,6 +128,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 couriers = savedCouriers,
                 selectedCourier = savedCouriers.firstOrNull(),
                 zones = savedZones,
+                catalogProducts = savedCatalog,
                 history = savedHistory
             )
         }
@@ -182,25 +187,77 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun onProductAmountChanged(newInput: String) {
-        val parsed = newInput.trim().toDoubleOrNull() ?: 0.0
+        val parsed = newInput.replace(",", ".").trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        _uiState.update { state -> applyProductAmount(state, newInput, parsed) }
+    }
+
+    fun addCatalogProductToOrder(price: Double) {
+        val safeAdd = price.coerceAtLeast(0.0)
+        if (safeAdd <= 0.0) return
         _uiState.update { state ->
-            val deliveryFee = state.quoteBreakdown?.effectiveTotal ?: 0.0
-            val grandTotal = (parsed + deliveryFee).coerceAtLeast(0.0)
-            val clampedTransfer = if (state.selectedPaymentMethod == PaymentMethodType.MIXED && grandTotal > 0.0) {
-                state.partialTransferAmount.coerceIn(0.0, grandTotal)
-            } else {
-                state.partialTransferAmount
-            }
-            val cashRemaining = (grandTotal - clampedTransfer).coerceAtLeast(0.0)
-            state.copy(
-                productAmountInput = newInput,
-                productAmount = parsed,
-                partialTransferAmount = clampedTransfer,
-                partialCashAmountInput = if (state.selectedPaymentMethod == PaymentMethodType.MIXED && grandTotal > 0.0) {
-                    formatCleanAmount(cashRemaining)
-                } else state.partialCashAmountInput
-            )
+            val nextAmount = kotlin.math.round((state.productAmount + safeAdd) * 100.0) / 100.0
+            applyProductAmount(state, formatCleanAmount(nextAmount), nextAmount)
         }
+    }
+
+    private fun applyProductAmount(
+        state: DeliveryUiState,
+        newInput: String,
+        parsed: Double
+    ): DeliveryUiState {
+        val deliveryFee = state.quoteBreakdown?.effectiveTotal ?: 0.0
+        val grandTotal = (parsed + deliveryFee).coerceAtLeast(0.0)
+        val clampedTransfer = if (state.selectedPaymentMethod == PaymentMethodType.MIXED && grandTotal > 0.0) {
+            state.partialTransferAmount.coerceIn(0.0, grandTotal)
+        } else {
+            state.partialTransferAmount
+        }
+        val cashRemaining = (grandTotal - clampedTransfer).coerceAtLeast(0.0)
+        return state.copy(
+            productAmountInput = newInput,
+            productAmount = parsed,
+            partialTransferAmount = clampedTransfer,
+            partialCashAmountInput = if (state.selectedPaymentMethod == PaymentMethodType.MIXED && grandTotal > 0.0) {
+                formatCleanAmount(cashRemaining)
+            } else state.partialCashAmountInput
+        )
+    }
+
+    fun addCatalogProduct(name: String, price: Double) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank() || price <= 0.0) return
+        val newItem = CatalogProductPreset(
+            id = UUID.randomUUID().toString(),
+            name = cleanName,
+            price = kotlin.math.round(price * 100.0) / 100.0
+        )
+        val updated = _uiState.value.catalogProducts + newItem
+        repository.saveCatalogProducts(updated)
+        _uiState.update { it.copy(catalogProducts = updated) }
+    }
+
+    fun updateCatalogProduct(item: CatalogProductPreset) {
+        val cleanName = item.name.trim()
+        if (cleanName.isBlank() || item.price <= 0.0) return
+        val normalized = item.copy(
+            name = cleanName,
+            price = kotlin.math.round(item.price * 100.0) / 100.0
+        )
+        val updated = _uiState.value.catalogProducts.map { if (it.id == normalized.id) normalized else it }
+        repository.saveCatalogProducts(updated)
+        _uiState.update { it.copy(catalogProducts = updated) }
+    }
+
+    fun deleteCatalogProduct(id: String) {
+        val updated = _uiState.value.catalogProducts.filterNot { it.id == id }
+        repository.saveCatalogProducts(updated)
+        _uiState.update { it.copy(catalogProducts = updated) }
+    }
+
+    fun resetCatalogProductsToDefault() {
+        val defaults = defaultCatalogProducts()
+        repository.saveCatalogProducts(defaults)
+        _uiState.update { it.copy(catalogProducts = defaults) }
     }
 
     fun onOrderCommentsChanged(newComments: String) {

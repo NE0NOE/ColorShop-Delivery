@@ -117,6 +117,7 @@ class MainActivity : ComponentActivity() {
                                             onCustomerNoteChanged = viewModel::onCustomerNoteChanged,
                                             onCustomerPhoneChanged = viewModel::onCustomerPhoneChanged,
                                             onProductAmountChanged = viewModel::onProductAmountChanged,
+                                            onAddCatalogProductToOrder = viewModel::addCatalogProductToOrder,
                                             onPartialTransferAmountChanged = viewModel::onPartialTransferAmountChanged,
                                             onPartialCashAmountChanged = viewModel::onPartialCashAmountChanged,
                                             onCashPaidAmountChanged = viewModel::onCashPaidAmountChanged,
@@ -178,6 +179,7 @@ class MainActivity : ComponentActivity() {
                                             currentConfig = uiState.config,
                                             couriers = uiState.couriers,
                                             zones = uiState.zones,
+                                            catalogProducts = uiState.catalogProducts,
                                             onSaveConfig = { updated ->
                                                 viewModel.updateStoreAndPricingConfig(updated)
                                             },
@@ -188,6 +190,10 @@ class MainActivity : ComponentActivity() {
                                             onAddSpecialZone = viewModel::addSpecialZone,
                                             onUpdateSpecialZone = viewModel::updateSpecialZone,
                                             onDeleteSpecialZone = viewModel::deleteSpecialZone,
+                                            onAddCatalogProduct = viewModel::addCatalogProduct,
+                                            onUpdateCatalogProduct = viewModel::updateCatalogProduct,
+                                            onDeleteCatalogProduct = viewModel::deleteCatalogProduct,
+                                            onResetCatalogProducts = viewModel::resetCatalogProductsToDefault,
                                             onApplyManualSurchargeAmount = { amount ->
                                                 viewModel.setManualExtraValue(amount)
                                                 currentTab = 0

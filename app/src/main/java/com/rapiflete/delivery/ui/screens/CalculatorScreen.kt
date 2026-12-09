@@ -161,6 +161,7 @@ fun CalculatorScreen(
     onCustomerNoteChanged: (String) -> Unit,
     onCustomerPhoneChanged: (String) -> Unit,
     onProductAmountChanged: (String) -> Unit = {},
+    onAddCatalogProductToOrder: (Double) -> Unit = {},
     onPartialTransferAmountChanged: (String) -> Unit = {},
     onPartialCashAmountChanged: (String) -> Unit = {},
     onCashPaidAmountChanged: (String) -> Unit = {},
@@ -1364,6 +1365,8 @@ fun CalculatorScreen(
                             onCustomerPhoneChanged = onCustomerPhoneChanged,
                             onApproximateDeliveryTimeChanged = onApproximateDeliveryTimeChanged,
                             onProductAmountChanged = onProductAmountChanged,
+                            onAddCatalogProductToOrder = onAddCatalogProductToOrder,
+                            onOpenSettings = onOpenSettings,
                             onOrderCommentsChanged = onOrderCommentsChanged,
                             onReceiptPhotoSelected = onReceiptPhotoSelected
                         )
@@ -1825,12 +1828,13 @@ fun CalculatorScreen(
                                         }
                                     }
 
-                                    // Chips rápidos de denominaciones frecuentes
-                                    val quickDenoms = if (uiState.cashPaidCurrency == CashPaymentCurrency.NIO) {
-                                        listOf(100.0, 200.0, 500.0, 1000.0)
-                                    } else {
-                                        listOf(5.0, 10.0, 20.0, 50.0, 100.0)
-                                    }
+                                    // Chips rápidos dinámicos según el total real a cobrar (producto + envío)
+                                    val quickDenoms = RoutingAndFareCalculator.suggestQuickCashTenderAmounts(
+                                        cashToCollectInBase = cashToCollectForChange,
+                                        paidCurrency = uiState.cashPaidCurrency,
+                                        baseCurrencySymbol = cur,
+                                        exchangeRate = cfg.usdExchangeRate
+                                    )
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -3042,6 +3046,8 @@ private fun CustomerFieldsForm(
     onCustomerPhoneChanged: (String) -> Unit,
     onApproximateDeliveryTimeChanged: (String) -> Unit,
     onProductAmountChanged: (String) -> Unit,
+    onAddCatalogProductToOrder: (Double) -> Unit = {},
+    onOpenSettings: () -> Unit = {},
     onOrderCommentsChanged: (String) -> Unit,
     onReceiptPhotoSelected: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -3310,6 +3316,62 @@ private fun CustomerFieldsForm(
             ),
             modifier = Modifier.fillMaxWidth()
         )
+
+        // Catálogo rápido de productos ColorShop (tocar para sumar sin incluir envío)
+        if (uiState.catalogProducts.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "🛍️ Catálogo rápido (toca para sumar):",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ColorShopMutedPlum
+                    )
+                    Text(
+                        text = "Editar",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ColorShopPrimary,
+                        modifier = Modifier.clickable { onOpenSettings() }
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    uiState.catalogProducts.forEach { item ->
+                        Surface(
+                            color = ColorShopSurfaceLow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, ColorShopPrimary.copy(alpha = 0.25f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onAddCatalogProductToOrder(item.price)
+                                }
+                        ) {
+                            Text(
+                                text = "+ ${item.name} ${RoutingAndFareCalculator.formatMoney(item.price, cur)}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ColorShopDeepPlum,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         // Comentarios del pedido
         OutlinedTextField(

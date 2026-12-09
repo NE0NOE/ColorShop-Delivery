@@ -107,6 +107,7 @@ import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
+import com.rapiflete.delivery.model.CatalogProductPreset
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.DEFAULT_CUSTOMER_MESSAGE_TEMPLATE
 import com.rapiflete.delivery.model.DEFAULT_DRIVER_DISPATCH_TEMPLATE
@@ -122,6 +123,7 @@ import com.rapiflete.delivery.model.SpecialZoneRule
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.SurchargeType
 import com.rapiflete.delivery.model.TransferBankType
+import com.rapiflete.delivery.model.defaultCatalogProducts
 import com.rapiflete.delivery.ui.components.ColorShopTopBar
 import com.rapiflete.delivery.ui.theme.ColorShopDeepPlum
 import com.rapiflete.delivery.ui.theme.ColorShopMagenta
@@ -143,12 +145,17 @@ fun SettingsScreen(
     currentConfig: StoreAndPricingConfig,
     couriers: List<CourierDriver>,
     zones: List<SpecialZoneRule>,
+    catalogProducts: List<CatalogProductPreset> = defaultCatalogProducts(),
     onSaveConfig: (StoreAndPricingConfig) -> Unit,
     onUpdateConfig: (StoreAndPricingConfig) -> Unit = {},
     onOpenCouriers: () -> Unit,
     onAddSpecialZone: (String, Double, Double, Double, Double, Boolean, Double) -> Unit,
     onUpdateSpecialZone: (SpecialZoneRule) -> Unit = {},
     onDeleteSpecialZone: (String) -> Unit,
+    onAddCatalogProduct: (String, Double) -> Unit = { _, _ -> },
+    onUpdateCatalogProduct: (CatalogProductPreset) -> Unit = {},
+    onDeleteCatalogProduct: (String) -> Unit = {},
+    onResetCatalogProducts: () -> Unit = {},
     onApplyManualSurchargeAmount: (Double) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -204,6 +211,10 @@ fun SettingsScreen(
     var preferentialDiscountText by remember(currentConfig) { mutableStateOf(currentConfig.preferentialDiscountPercent.toString()) }
 
     var isTemplatesExpanded by remember { mutableStateOf(false) }
+    var isCatalogExpanded by remember { mutableStateOf(false) }
+    var editingCatalogId by remember { mutableStateOf<String?>(null) }
+    var catalogNameInput by remember { mutableStateOf("") }
+    var catalogPriceInput by remember { mutableStateOf("") }
     var showLivePreview by rememberSaveable { mutableStateOf(false) }
     var previewFormatMode by rememberSaveable { mutableIntStateOf(0) } // 0 = Texto WhatsApp, 1 = Recibo en Imagen
     var selectedTemplateTab by remember { mutableIntStateOf(0) } // 0 = Cliente, 1 = Motorizado
@@ -2383,6 +2394,253 @@ fun SettingsScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = ColorShopMutedPlum,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // SECCIÓN: 🛍️ Catálogo de Productos Rápidos (Colapsable)
+            Surface(
+                color = Color.White,
+                shape = RoundedCornerShape(26.dp),
+                shadowElevation = 5.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, ColorShopSurfaceHigh, RoundedCornerShape(26.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { isCatalogExpanded = !isCatalogExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(ColorShopSurfaceLow),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("🛍️", fontSize = 18.sp)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Catálogo de Productos Rápidos",
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = ColorShopDeepPlum,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    CategoryBadge(
+                                        text = "${catalogProducts.size}",
+                                        containerColor = ColorShopPinkPill.copy(alpha = 0.6f),
+                                        contentColor = ColorShopPrimary
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "${catalogProducts.size} productos configurados • Toca para editar precios",
+                                    fontSize = 11.sp,
+                                    color = ColorShopMutedPlum,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = { isCatalogExpanded = !isCatalogExpanded },
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isCatalogExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (isCatalogExpanded) "Colapsar catálogo" else "Expandir catálogo",
+                                tint = ColorShopPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isCatalogExpanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            HorizontalDivider(color = ColorShopSurfaceHigh.copy(alpha = 0.6f))
+
+                            catalogProducts.forEach { prod ->
+                                Surface(
+                                    color = ColorShopSurfaceLow.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = prod.name,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = ColorShopDeepPlum
+                                            )
+                                            Text(
+                                                text = RoutingAndFareCalculator.formatMoney(prod.price, currencySymbol),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = ColorShopPrimary
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            IconButton(
+                                                onClick = {
+                                                    editingCatalogId = prod.id
+                                                    catalogNameInput = prod.name
+                                                    catalogPriceInput = if (prod.price % 1.0 == 0.0) prod.price.toInt().toString() else prod.price.toString()
+                                                },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Edit,
+                                                    contentDescription = "Editar producto",
+                                                    tint = ColorShopPrimary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    if (editingCatalogId == prod.id) {
+                                                        editingCatalogId = null
+                                                        catalogNameInput = ""
+                                                        catalogPriceInput = ""
+                                                    }
+                                                    onDeleteCatalogProduct(prod.id)
+                                                },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.DeleteOutline,
+                                                    contentDescription = "Eliminar producto",
+                                                    tint = Color(0xFFB41340),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = catalogNameInput,
+                                    onValueChange = { catalogNameInput = it },
+                                    label = { Text("Producto", fontSize = 11.sp) },
+                                    placeholder = { Text("Ej. Lentes", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = ColorShopPrimary,
+                                        unfocusedBorderColor = ColorShopSurfaceHigh
+                                    ),
+                                    modifier = Modifier.weight(1.2f)
+                                )
+                                OutlinedTextField(
+                                    value = catalogPriceInput,
+                                    onValueChange = { catalogPriceInput = it },
+                                    label = { Text("Precio ($currencySymbol)", fontSize = 11.sp) },
+                                    placeholder = { Text("400", fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = ColorShopPrimary,
+                                        unfocusedBorderColor = ColorShopSurfaceHigh
+                                    ),
+                                    modifier = Modifier.weight(0.9f)
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        val parsedPrice = catalogPriceInput.replace(",", ".").trim().toDoubleOrNull() ?: 0.0
+                                        if (catalogNameInput.isNotBlank() && parsedPrice > 0.0) {
+                                            val editId = editingCatalogId
+                                            if (editId != null) {
+                                                onUpdateCatalogProduct(CatalogProductPreset(editId, catalogNameInput.trim(), parsedPrice))
+                                                editingCatalogId = null
+                                            } else {
+                                                onAddCatalogProduct(catalogNameInput.trim(), parsedPrice)
+                                            }
+                                            catalogNameInput = ""
+                                            catalogPriceInput = ""
+                                        } else {
+                                            Toast.makeText(context, "Ingresa nombre y precio mayor a 0", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ColorShopPrimary),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (editingCatalogId != null) Icons.Default.Check else Icons.Default.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (editingCatalogId != null) "Guardar Producto" else "Agregar Producto",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+
+                                Surface(
+                                    color = Color.Transparent,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .border(1.dp, ColorShopMutedPlum.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            editingCatalogId = null
+                                            catalogNameInput = ""
+                                            catalogPriceInput = ""
+                                            onResetCatalogProducts()
+                                            Toast.makeText(context, "Catálogo restaurado a precios ColorShop", Toast.LENGTH_SHORT).show()
+                                        }
+                                ) {
+                                    Text(
+                                        text = "↺ Restaurar catálogo",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ColorShopMutedPlum,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
                                     )
                                 }
                             }

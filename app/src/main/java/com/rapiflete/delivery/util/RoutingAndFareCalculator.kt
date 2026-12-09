@@ -361,6 +361,54 @@ object RoutingAndFareCalculator {
         }
     }
 
+    fun suggestQuickCashTenderAmounts(
+        cashToCollectInBase: Double,
+        paidCurrency: CashPaymentCurrency,
+        baseCurrencySymbol: String = "C$",
+        exchangeRate: Double = 36.60
+    ): List<Double> {
+        val safeRate = if (exchangeRate > 0.0) exchangeRate else 36.60
+        val baseIsUsd = baseCurrencySymbol.trim() == "$"
+        val safeCollect = cashToCollectInBase.coerceAtLeast(0.0)
+        val neededInPaid = when {
+            (baseIsUsd && paidCurrency == CashPaymentCurrency.USD) ||
+                (!baseIsUsd && paidCurrency == CashPaymentCurrency.NIO) -> safeCollect
+            !baseIsUsd && paidCurrency == CashPaymentCurrency.USD -> safeCollect / safeRate
+            else -> safeCollect * safeRate
+        }
+
+        if (paidCurrency == CashPaymentCurrency.NIO) {
+            val baseDenoms = listOf(200.0, 500.0, 1000.0, 1500.0, 2000.0)
+            if (neededInPaid <= 0.009) return baseDenoms
+            val candidates = linkedSetOf<Double>()
+            val next100 = (kotlin.math.floor(neededInPaid / 100.0) + 1.0) * 100.0
+            if (next100 - neededInPaid > 0.009) {
+                candidates.add(next100)
+            }
+            baseDenoms.filterTo(candidates) { it > neededInPaid + 0.009 }
+            if (neededInPaid >= 2000.0) {
+                val next500 = (kotlin.math.floor(neededInPaid / 500.0) + 1.0) * 500.0
+                val next1000 = (kotlin.math.floor(neededInPaid / 1000.0) + 1.0) * 1000.0
+                if (next500 - neededInPaid > 0.009) candidates.add(next500)
+                if (next1000 - neededInPaid > 0.009) candidates.add(next1000)
+            }
+            return candidates.sorted().take(5)
+        } else {
+            val defaultUsdDenoms = listOf(5.0, 10.0, 20.0, 50.0, 100.0)
+            if (neededInPaid <= 0.009) return defaultUsdDenoms
+            val usdChoices = listOf(5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 100.0)
+            val candidates = linkedSetOf<Double>()
+            usdChoices.filterTo(candidates) { it > neededInPaid + 0.009 }
+            if (neededInPaid >= 100.0) {
+                val next20 = (kotlin.math.floor(neededInPaid / 20.0) + 1.0) * 20.0
+                val next50 = (kotlin.math.floor(neededInPaid / 50.0) + 1.0) * 50.0
+                if (next20 - neededInPaid > 0.009) candidates.add(next20)
+                if (next50 - neededInPaid > 0.009) candidates.add(next50)
+            }
+            return candidates.sorted().take(5)
+        }
+    }
+
     fun buildScheduleSummaryLine(config: StoreAndPricingConfig): String {
         val parts = mutableListOf<String>()
         if (config.weekdayOpenText.isNotBlank() && config.weekdayCloseText.isNotBlank()) {
