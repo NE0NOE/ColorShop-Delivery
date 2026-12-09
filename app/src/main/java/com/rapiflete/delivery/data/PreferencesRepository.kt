@@ -2,6 +2,8 @@ package com.rapiflete.delivery.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.rapiflete.delivery.model.CashPaymentCurrency
+import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.CourierStatus
 import com.rapiflete.delivery.model.DistanceCalculationMode
@@ -38,6 +40,7 @@ class PreferencesRepository(context: Context) {
             storeLat = prefs.getString("storeLat", defaults.storeLat.toString())?.toDoubleOrNull() ?: defaults.storeLat,
             storeLng = prefs.getString("storeLng", defaults.storeLng.toString())?.toDoubleOrNull() ?: defaults.storeLng,
             currencySymbol = prefs.getString("currencySymbol", defaults.currencySymbol) ?: defaults.currencySymbol,
+            usdExchangeRate = prefs.getString("usdExchangeRate", defaults.usdExchangeRate.toString())?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: defaults.usdExchangeRate,
             minimumFare = prefs.getString("minimumFare", defaults.minimumFare.toString())?.toDoubleOrNull() ?: defaults.minimumFare,
             includedKmInMinimum = prefs.getString("includedKmInMinimum", defaults.includedKmInMinimum.toString())?.toDoubleOrNull() ?: defaults.includedKmInMinimum,
             costPerExtraKm = prefs.getString("costPerExtraKm", defaults.costPerExtraKm.toString())?.toDoubleOrNull() ?: defaults.costPerExtraKm,
@@ -78,6 +81,7 @@ class PreferencesRepository(context: Context) {
             putString("storeLat", config.storeLat.toString())
             putString("storeLng", config.storeLng.toString())
             putString("currencySymbol", config.currencySymbol)
+            putString("usdExchangeRate", config.usdExchangeRate.toString())
             putString("minimumFare", config.minimumFare.toString())
             putString("includedKmInMinimum", config.includedKmInMinimum.toString())
             putString("costPerExtraKm", config.costPerExtraKm.toString())
@@ -273,7 +277,13 @@ class PreferencesRepository(context: Context) {
                         driverPaidAt = obj.optString("driverPaidAt", ""),
                         isPaymentPendingOnDelivery = obj.optBoolean("isPaymentPendingOnDelivery", false),
                         partialTransferAmount = obj.optDouble("partialTransferAmount", 0.0),
-                        partialCashAmount = obj.optDouble("partialCashAmount", 0.0)
+                        partialCashAmount = obj.optDouble("partialCashAmount", 0.0),
+                        cashPaidAmount = obj.optDouble("cashPaidAmount", 0.0),
+                        cashPaidCurrency = runCatching { CashPaymentCurrency.valueOf(obj.optString("cashPaidCurrency")) }.getOrDefault(CashPaymentCurrency.NIO),
+                        exchangeRateUsed = obj.optDouble("exchangeRateUsed", 36.60).takeIf { it > 0.0 } ?: 36.60,
+                        changeProvider = runCatching { ChangeProvider.valueOf(obj.optString("changeProvider")) }.getOrDefault(ChangeProvider.NONE),
+                        changeAmount = obj.optDouble("changeAmount", 0.0),
+                        storeChangeAdvance = obj.optDouble("storeChangeAdvance", 0.0)
                     )
                 )
             }
@@ -321,6 +331,12 @@ class PreferencesRepository(context: Context) {
                 put("isPaymentPendingOnDelivery", record.isPaymentPendingOnDelivery)
                 put("partialTransferAmount", record.partialTransferAmount)
                 put("partialCashAmount", record.partialCashAmount)
+                put("cashPaidAmount", record.cashPaidAmount)
+                put("cashPaidCurrency", record.cashPaidCurrency.name)
+                put("exchangeRateUsed", record.exchangeRateUsed)
+                put("changeProvider", record.changeProvider.name)
+                put("changeAmount", record.changeAmount)
+                put("storeChangeAdvance", record.storeChangeAdvance)
             }
             arr.put(obj)
         }

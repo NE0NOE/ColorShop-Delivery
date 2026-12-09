@@ -10,6 +10,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.rapiflete.delivery.model.CashPaymentCurrency
+import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.FrozenDestination
 import com.rapiflete.delivery.model.OrderStatus
@@ -18,6 +20,7 @@ import com.rapiflete.delivery.model.QuoteBreakdown
 import com.rapiflete.delivery.model.SavedQuoteRecord
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.TransferBankType
+import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
 import java.io.File
 import java.io.FileOutputStream
@@ -85,7 +88,9 @@ object ReceiptImageGenerator {
         isPaymentPendingOnDelivery: Boolean = false,
         partialTransferAmount: Double = 0.0,
         customTemplate: String = config.customerMessageTemplate,
-        receiptNumber: String? = null
+        receiptNumber: String? = null,
+        cashPaidAmount: Double = 0.0,
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO
     ): Bitmap {
         val cur = config.currencySymbol
         val deliveryFee = quote.effectiveTotal
@@ -121,7 +126,10 @@ object ReceiptImageGenerator {
             scheduleInfo = RoutingAndFareCalculator.buildScheduleSummaryLine(config),
             isPaymentPendingOnDelivery = isPaymentPendingOnDelivery,
             partialTransferAmount = partialTransferAmount,
-            template = customTemplate
+            template = customTemplate,
+            cashPaidAmount = cashPaidAmount,
+            cashPaidCurrency = cashPaidCurrency,
+            exchangeRate = config.usdExchangeRate
         )
     }
 
@@ -146,7 +154,10 @@ object ReceiptImageGenerator {
         isPaymentPendingOnDelivery: Boolean = false,
         partialTransferAmount: Double = 0.0,
         customTemplate: String = config.driverDispatchTemplate,
-        dispatchNumber: String? = null
+        dispatchNumber: String? = null,
+        cashPaidAmount: Double = 0.0,
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+        changeProvider: ChangeProvider = ChangeProvider.NONE
     ): Bitmap {
         val cur = config.currencySymbol
         val deliveryFee = quote.effectiveTotal
@@ -159,7 +170,24 @@ object ReceiptImageGenerator {
         )
 
         val cleanDest = cleanDestinationLabel(destination.label)
-        val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+        val baseMixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+        val cashToCollectForChange = when (paymentMethod) {
+            PaymentMethodType.CASH -> grandTotal
+            PaymentMethodType.MIXED -> baseMixed.cashToCollect
+            else -> 0.0
+        }
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+            calculateCashChange(
+                cashToCollectInBase = cashToCollectForChange,
+                paidAmount = cashPaidAmount,
+                paidCurrency = cashPaidCurrency,
+                baseCurrencySymbol = cur,
+                exchangeRate = config.usdExchangeRate,
+                requestedChangeProvider = changeProvider
+            )
+        } else null
+        val storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
+        val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount, storeChangeAdvance)
 
         val isDriverPaid = paymentMethod == PaymentMethodType.CASH ||
             (paymentMethod == PaymentMethodType.MIXED && mixed.isDriverFullyPaidByCash)
@@ -193,7 +221,11 @@ object ReceiptImageGenerator {
             driverPaidAt = driverPaidAt,
             isPaymentPendingOnDelivery = isPaymentPendingOnDelivery,
             partialTransferAmount = partialTransferAmount,
-            template = customTemplate
+            template = customTemplate,
+            cashPaidAmount = cashPaidAmount,
+            cashPaidCurrency = cashPaidCurrency,
+            exchangeRate = config.usdExchangeRate,
+            changeProvider = changeProvider
         )
     }
 
@@ -231,7 +263,10 @@ object ReceiptImageGenerator {
             scheduleInfo = RoutingAndFareCalculator.buildScheduleSummaryLine(config),
             isPaymentPendingOnDelivery = isPaymentPendingOnDelivery,
             partialTransferAmount = record.effectiveTransferAmount,
-            template = config.customerMessageTemplate
+            template = config.customerMessageTemplate,
+            cashPaidAmount = record.cashPaidAmount,
+            cashPaidCurrency = record.cashPaidCurrency,
+            exchangeRate = record.exchangeRateUsed
         )
     }
 
@@ -270,7 +305,11 @@ object ReceiptImageGenerator {
             driverPaidAt = record.driverPaidAt,
             isPaymentPendingOnDelivery = isPaymentPendingOnDelivery,
             partialTransferAmount = record.effectiveTransferAmount,
-            template = config.driverDispatchTemplate
+            template = config.driverDispatchTemplate,
+            cashPaidAmount = record.cashPaidAmount,
+            cashPaidCurrency = record.cashPaidCurrency,
+            exchangeRate = record.exchangeRateUsed,
+            changeProvider = record.changeProvider
         )
     }
 
@@ -288,6 +327,7 @@ object ReceiptImageGenerator {
 
         val totalCashDriverDeducted = activeRecords.sumOf { it.driverCashRetained }
         val totalCashStoreOwed = activeRecords.sumOf { it.storeCashOwedByDriver }
+        val totalStoreChangeAdvance = activeRecords.sumOf { it.effectiveStoreChangeAdvance }
 
         val storeOwedToDriverRecords = activeRecords.filter { it.driverPendingFromStore > 0.009 }
         val electronicPaid = storeOwedToDriverRecords.filter { it.isDriverPaid }
@@ -403,12 +443,17 @@ object ReceiptImageGenerator {
 
         paint.textSize = 50f
         paint.color = COLOR_PRIMARY
-        canvas.drawText("$currencySymbol ${totalCashStoreOwed.toInt()}", 80f, y + 135f, paint)
+        canvas.drawText(RoutingAndFareCalculator.formatMoney(totalCashStoreOwed, currencySymbol), 80f, y + 135f, paint)
 
-        paint.textSize = 24f
+        paint.textSize = 23f
         paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
         paint.color = COLOR_TEXT_MUTED
-        canvas.drawText("El motorizado ya retuvo su tarifa de envío y debe depositar este monto a ColorShop.", 80f, y + 190f, paint)
+        val depositNote = if (totalStoreChangeAdvance > 0.009) {
+            "Incluye ${RoutingAndFareCalculator.formatMoney(totalStoreChangeAdvance, currencySymbol)} de cambio adelantado por tienda al motorizado."
+        } else {
+            "El motorizado ya retuvo su tarifa de envío y debe depositar este monto a ColorShop."
+        }
+        canvas.drawText(depositNote, 80f, y + 190f, paint)
 
         // Footer
         val footerDate = SimpleDateFormat("dd/MM/yyyy hh:mm a", Locale.US).format(Date())
@@ -445,11 +490,31 @@ object ReceiptImageGenerator {
         scheduleInfo: String,
         isPaymentPendingOnDelivery: Boolean = false,
         partialTransferAmount: Double = 0.0,
-        template: String = ""
+        template: String = "",
+        cashPaidAmount: Double = 0.0,
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+        exchangeRate: Double = 36.60
     ): Bitmap {
         val checkTemplate = template.isNotBlank()
         val isMixed = paymentMethod == PaymentMethodType.MIXED
         val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+        val cashToCollectForChange = when (paymentMethod) {
+            PaymentMethodType.CASH -> grandTotal
+            PaymentMethodType.MIXED -> mixed.cashToCollect
+            else -> 0.0
+        }
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+            calculateCashChange(
+                cashToCollectInBase = cashToCollectForChange,
+                paidAmount = cashPaidAmount,
+                paidCurrency = cashPaidCurrency,
+                baseCurrencySymbol = currencySymbol,
+                exchangeRate = exchangeRate,
+                requestedChangeProvider = ChangeProvider.NONE
+            )
+        } else null
+        val showPaidCashRow = changeDetails != null && changeDetails.hasCashPaymentSpecified
+        val showCustomerChangeRow = changeDetails != null && changeDetails.hasChangeDue
 
         // Verificación de campos incluidos en la plantilla activa
         val showCustomer = !checkTemplate || template.contains("{cliente}", ignoreCase = true) || template.contains("Cliente", ignoreCase = true) || template.contains("Recibe", ignoreCase = true)
@@ -499,7 +564,7 @@ object ReceiptImageGenerator {
         }
 
         // Card 3 verificación
-        val hasFinanceRows = showMerchandise || showDeliveryFee || isMixed
+        val hasFinanceRows = showMerchandise || showDeliveryFee || isMixed || showPaidCashRow || showCustomerChangeRow
         val hasFinanceCard = hasFinanceRows || showTotal
 
         // Precalcular altura dinámica total
@@ -513,6 +578,8 @@ object ReceiptImageGenerator {
             if (showMerchandise) rowsIn3++
             if (showDeliveryFee) rowsIn3++
             if (isMixed) rowsIn3 += 2
+            if (showPaidCashRow) rowsIn3++
+            if (showCustomerChangeRow) rowsIn3++
             val grandBoxH = if (showTotal) 155f else 0f
             val dividerH = if (rowsIn3 > 0 && showTotal) 20f else 0f
             val c3H = 65f + (rowsIn3 * 50f) + dividerH + grandBoxH + 15f
@@ -635,6 +702,8 @@ object ReceiptImageGenerator {
             if (showMerchandise) rowsIn3++
             if (showDeliveryFee) rowsIn3++
             if (isMixed) rowsIn3 += 2
+            if (showPaidCashRow) rowsIn3++
+            if (showCustomerChangeRow) rowsIn3++
             val grandBoxH = if (showTotal) 155f else 0f
             val dividerH = if (rowsIn3 > 0 && showTotal) 20f else 0f
             val card3Height = 65f + (rowsIn3 * 50f) + dividerH + grandBoxH + 15f
@@ -693,6 +762,34 @@ object ReceiptImageGenerator {
                 paint.color = COLOR_BLUE
                 paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 canvas.drawText("- $currencySymbol ${String.format(Locale.US, "%.2f", mixed.transferAmount)}", BITMAP_WIDTH - 280f, rY, paint)
+                rY += 50f
+            }
+
+            if (showPaidCashRow && changeDetails != null) {
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                paint.color = COLOR_TEXT_MUTED
+                paint.textSize = 24f
+                val paidLabel = if (changeDetails.isExactPayment) "Paga en Efectivo (Exacto):" else "Paga en Efectivo:"
+                canvas.drawText(paidLabel, 80f, rY, paint)
+                paint.color = COLOR_TEXT_MAIN
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                val paidVal = if (changeDetails.isForeignCurrencyPayment) {
+                    "${RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, changeDetails.paidCurrency.symbol)} (${RoutingAndFareCalculator.formatMoney(changeDetails.equivalentPaidInBase, currencySymbol)})"
+                } else {
+                    RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, currencySymbol)
+                }
+                canvas.drawText(paidVal, BITMAP_WIDTH - 340f, rY, paint)
+                rY += 50f
+            }
+
+            if (showCustomerChangeRow && changeDetails != null) {
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                paint.color = COLOR_TEXT_MUTED
+                paint.textSize = 24f
+                canvas.drawText("Cambio a Recibir:", 80f, rY, paint)
+                paint.color = COLOR_GREEN
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                canvas.drawText(RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, currencySymbol), BITMAP_WIDTH - 280f, rY, paint)
                 rY += 50f
             }
 
@@ -875,11 +972,34 @@ object ReceiptImageGenerator {
         driverPaidAt: String,
         isPaymentPendingOnDelivery: Boolean = false,
         partialTransferAmount: Double = 0.0,
-        template: String = ""
+        template: String = "",
+        cashPaidAmount: Double = 0.0,
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+        exchangeRate: Double = 36.60,
+        changeProvider: ChangeProvider = ChangeProvider.NONE
     ): Bitmap {
         val checkTemplate = template.isNotBlank()
         val isMixed = paymentMethod == PaymentMethodType.MIXED
-        val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+        val baseMixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+        val cashToCollectForChange = when (paymentMethod) {
+            PaymentMethodType.CASH -> grandTotal
+            PaymentMethodType.MIXED -> baseMixed.cashToCollect
+            else -> 0.0
+        }
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+            calculateCashChange(
+                cashToCollectInBase = cashToCollectForChange,
+                paidAmount = cashPaidAmount,
+                paidCurrency = cashPaidCurrency,
+                baseCurrencySymbol = currencySymbol,
+                exchangeRate = exchangeRate,
+                requestedChangeProvider = changeProvider
+            )
+        } else null
+        val storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
+        val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount, storeChangeAdvance)
+        val showDriverPaidCashRow = changeDetails != null && changeDetails.hasCashPaymentSpecified
+        val showDriverChangeRow = changeDetails != null && changeDetails.hasCashPaymentSpecified
 
         val showCustomer = !checkTemplate || template.contains("{cliente}", ignoreCase = true) || template.contains("Cliente", ignoreCase = true) || template.contains("Recibe", ignoreCase = true)
         val showPhone = (!checkTemplate || template.contains("{telefono_cliente}", ignoreCase = true) || template.contains("Teléfono", ignoreCase = true)) && customerPhone.isNotBlank()
@@ -924,7 +1044,7 @@ object ReceiptImageGenerator {
             clientItems.add(ReceiptItem("Notas:", cleanNotes, isPrimaryColor = true))
         }
 
-        val hasFinanceRows = showMerchandise || showDeliveryFee || isMixed
+        val hasFinanceRows = showMerchandise || showDeliveryFee || isMixed || showDriverPaidCashRow || showDriverChangeRow
         val hasFinanceCard = hasFinanceRows || showTotal
 
         // Precalcular altura dinámica total
@@ -937,6 +1057,8 @@ object ReceiptImageGenerator {
             if (showMerchandise) rowsIn3++
             if (showDeliveryFee) rowsIn3++
             if (isMixed) rowsIn3++
+            if (showDriverPaidCashRow) rowsIn3++
+            if (showDriverChangeRow) rowsIn3++
             val collectBoxH = if (showTotal) 155f else 0f
             val dividerH = if (rowsIn3 > 0 && showTotal) 20f else 0f
             estHeight += 65f + (rowsIn3 * 50f) + dividerH + collectBoxH + 40f
@@ -1042,6 +1164,8 @@ object ReceiptImageGenerator {
             if (showMerchandise) rowsIn3++
             if (showDeliveryFee) rowsIn3++
             if (isMixed) rowsIn3++
+            if (showDriverPaidCashRow) rowsIn3++
+            if (showDriverChangeRow) rowsIn3++
             val collectBoxH = if (showTotal) 155f else 0f
             val dividerH = if (rowsIn3 > 0 && showTotal) 20f else 0f
             val card3Height = 65f + (rowsIn3 * 50f) + dividerH + collectBoxH + 15f
@@ -1091,6 +1215,46 @@ object ReceiptImageGenerator {
                 paint.color = COLOR_BLUE
                 paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 canvas.drawText("- $currencySymbol ${String.format(Locale.US, "%.2f", mixed.transferAmount)}", BITMAP_WIDTH - 280f, rY, paint)
+                rY += 50f
+            }
+
+            if (showDriverPaidCashRow && changeDetails != null) {
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                paint.color = COLOR_TEXT_MUTED
+                paint.textSize = 24f
+                canvas.drawText("Cliente paga con:", 80f, rY, paint)
+                paint.color = COLOR_TEXT_MAIN
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                val paidVal = if (changeDetails.isForeignCurrencyPayment) {
+                    "${RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, changeDetails.paidCurrency.symbol)} (${RoutingAndFareCalculator.formatMoney(changeDetails.equivalentPaidInBase, currencySymbol)})"
+                } else {
+                    RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, currencySymbol)
+                }
+                canvas.drawText(paidVal, BITMAP_WIDTH - 340f, rY, paint)
+                rY += 50f
+            }
+
+            if (showDriverChangeRow && changeDetails != null) {
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                paint.color = COLOR_TEXT_MUTED
+                paint.textSize = 24f
+                canvas.drawText("Cambio a entregar:", 80f, rY, paint)
+                paint.color = when {
+                    changeDetails.effectiveChangeProvider == ChangeProvider.STORE -> COLOR_PRIMARY
+                    changeDetails.hasChangeDue -> COLOR_BLUE
+                    changeDetails.isInsufficient -> COLOR_RED
+                    else -> COLOR_GREEN
+                }
+                paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                val changeVal = when {
+                    changeDetails.hasChangeDue -> {
+                        val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
+                        "${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, currencySymbol)} ($tag)"
+                    }
+                    changeDetails.isExactPayment -> "Exacto ($currencySymbol 0)"
+                    else -> "Faltan ${RoutingAndFareCalculator.formatMoney(changeDetails.shortfallInBase, currencySymbol)}"
+                }
+                canvas.drawText(changeVal, BITMAP_WIDTH - 340f, rY, paint)
                 rY += 50f
             }
 
@@ -1203,23 +1367,32 @@ object ReceiptImageGenerator {
             paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             val driverStatusHeader = when (paymentMethod) {
                 PaymentMethodType.MIXED -> {
+                    val feeStr = RoutingAndFareCalculator.formatMoney(deliveryFee, currencySymbol)
+                    val cashStr = RoutingAndFareCalculator.formatMoney(mixed.cashToCollect, currencySymbol)
+                    val owedStr = RoutingAndFareCalculator.formatMoney(mixed.storeOwedByDriver, currencySymbol)
+                    val pendingStr = RoutingAndFareCalculator.formatMoney(mixed.driverPendingFromStore, currencySymbol)
                     when {
                         mixed.storeOwedByDriver > 0.009 -> {
-                            "✅ ENVÍO CUBIERTO ($currencySymbol ${deliveryFee.toInt()}) • DEPOSITAR A TIENDA: $currencySymbol ${mixed.storeOwedByDriver.toInt()}"
+                            "✅ ENVÍO CUBIERTO ($feeStr) • DEPOSITAR A TIENDA: $owedStr"
                         }
                         mixed.driverPendingFromStore <= 0.009 -> {
-                            "✅ ENVÍO CUBIERTO EN EFECTIVO ($currencySymbol ${deliveryFee.toInt()}) • SALDO TIENDA: $currencySymbol 0"
+                            "✅ ENVÍO CUBIERTO ($feeStr) • SALDO TIENDA: $currencySymbol 0"
                         }
                         else -> {
                             if (isDriverPaid) {
-                                "✅ ENVÍO LIQUIDADO: Cobraste $currencySymbol${mixed.cashToCollect.toInt()} + Tienda pagó $currencySymbol${mixed.driverPendingFromStore.toInt()}"
+                                "✅ ENVÍO LIQUIDADO: Cobraste $cashStr + Tienda pagó $pendingStr"
                             } else {
-                                "⏳ RETIENES $currencySymbol ${mixed.cashToCollect.toInt()} EFECTIVO • TIENDA TE DEBE: $currencySymbol ${mixed.driverPendingFromStore.toInt()}"
+                                "⏳ RETIENES $cashStr EFECTIVO • TIENDA TE DEBE: $pendingStr"
                             }
                         }
                     }
                 }
-                PaymentMethodType.CASH -> "✅ PAGO MOTORIZADO: Te descuentas tu tarifa de envío ($currencySymbol ${deliveryFee.toInt()})"
+                PaymentMethodType.CASH -> if (storeChangeAdvance > 0.009) {
+                    val totalStoreDeposit = productAmount + storeChangeAdvance
+                    "✅ TIENDA ADELANTÓ ${RoutingAndFareCalculator.formatMoney(storeChangeAdvance, currencySymbol)} CAMBIO • DEPOSITAR: ${RoutingAndFareCalculator.formatMoney(totalStoreDeposit, currencySymbol)}"
+                } else {
+                    "✅ PAGO MOTORIZADO: Te descuentas tu tarifa de envío (${RoutingAndFareCalculator.formatMoney(deliveryFee, currencySymbol)})"
+                }
                 PaymentMethodType.TRANSFER -> if (isPaymentPendingOnDelivery) {
                     "⏳ PAGO MOTORIZADO: Tienda te pagará ($currencySymbol ${deliveryFee.toInt()}) tras confirmarse"
                 } else if (isDriverPaid) {
@@ -1244,19 +1417,29 @@ object ReceiptImageGenerator {
             paint.color = COLOR_TEXT_MAIN
             val settlementAdvice = when (paymentMethod) {
                 PaymentMethodType.MIXED -> {
+                    val cashStr = RoutingAndFareCalculator.formatMoney(mixed.cashToCollect, currencySymbol)
+                    val feeStr = RoutingAndFareCalculator.formatMoney(deliveryFee, currencySymbol)
+                    val owedStr = RoutingAndFareCalculator.formatMoney(mixed.storeOwedByDriver, currencySymbol)
+                    val pendingStr = RoutingAndFareCalculator.formatMoney(mixed.driverPendingFromStore, currencySymbol)
+                    val advSuffix = if (storeChangeAdvance > 0.009) " (incl. ${RoutingAndFareCalculator.formatMoney(storeChangeAdvance, currencySymbol)} cambio tienda)" else ""
                     when {
                         mixed.storeOwedByDriver > 0.009 -> {
-                            "Cobras $currencySymbol ${mixed.cashToCollect.toInt()} en efectivo. Te descuentas tu envío ($currencySymbol ${deliveryFee.toInt()}) y depositas $currencySymbol ${mixed.storeOwedByDriver.toInt()} a tienda."
+                            "Cobras $cashStr en efectivo. Te descuentas tu envío ($feeStr) y depositas $owedStr a tienda$advSuffix."
                         }
                         mixed.driverPendingFromStore <= 0.009 -> {
-                            "Cobras $currencySymbol ${mixed.cashToCollect.toInt()} en efectivo y te lo quedas por tu envío ($currencySymbol ${deliveryFee.toInt()}). No depositas nada a tienda."
+                            "Cobras $cashStr en efectivo y te lo quedas por tu envío ($feeStr). No depositas nada a tienda$advSuffix."
                         }
                         else -> {
-                            "Cobras $currencySymbol ${mixed.cashToCollect.toInt()} en efectivo para tu envío. No depositas a tienda y ColorShop te pagará el resto ($currencySymbol ${mixed.driverPendingFromStore.toInt()})."
+                            "Cobras $cashStr en efectivo para tu envío. No depositas a tienda y ColorShop te pagará el resto ($pendingStr)."
                         }
                     }
                 }
-                PaymentMethodType.CASH -> "Cobras $currencySymbol ${grandTotal.toInt()} al cliente. Te retienes $currencySymbol ${deliveryFee.toInt()} de tu envío y depositas $currencySymbol ${productAmount.toInt()} a tienda."
+                PaymentMethodType.CASH -> if (storeChangeAdvance > 0.009) {
+                    val totalStoreDeposit = productAmount + storeChangeAdvance
+                    "Cobras ${RoutingAndFareCalculator.formatMoney(grandTotal, currencySymbol)}, retienes ${RoutingAndFareCalculator.formatMoney(deliveryFee, currencySymbol)} y depositas ${RoutingAndFareCalculator.formatMoney(totalStoreDeposit, currencySymbol)} (Prod + Cambio tienda)."
+                } else {
+                    "Cobras $currencySymbol ${grandTotal.toInt()} al cliente. Te retienes $currencySymbol ${deliveryFee.toInt()} de tu envío y depositas $currencySymbol ${productAmount.toInt()} a tienda."
+                }
                 PaymentMethodType.TRANSFER -> if (isPaymentPendingOnDelivery) {
                     "El cliente transferirá $currencySymbol ${grandTotal.toInt()} a $transferBankName. Verificar comprobante o confirmación de tienda antes de entregar. Tienda te pagará tu envío ($currencySymbol ${deliveryFee.toInt()})."
                 } else if (isDriverPaid) {

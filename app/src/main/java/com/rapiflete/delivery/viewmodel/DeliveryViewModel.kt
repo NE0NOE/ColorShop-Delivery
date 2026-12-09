@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rapiflete.delivery.data.PreferencesRepository
+import com.rapiflete.delivery.model.CashPaymentCurrency
+import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.CourierStatus
 import com.rapiflete.delivery.model.DistanceCalculationMode
@@ -18,6 +20,7 @@ import com.rapiflete.delivery.model.SavedQuoteRecord
 import com.rapiflete.delivery.model.SpecialZoneRule
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.TransferBankType
+import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
 import com.rapiflete.delivery.util.LocationParserAndFreezer
 import com.rapiflete.delivery.util.RoutingAndFareCalculator
@@ -65,6 +68,10 @@ data class DeliveryUiState(
     val partialTransferAmount: Double = 0.0,
     val partialTransferAmountInput: String = "",
     val partialCashAmountInput: String = "",
+    val cashPaidAmount: Double = 0.0,
+    val cashPaidAmountInput: String = "",
+    val cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+    val changeProvider: ChangeProvider = ChangeProvider.STORE,
     val isLoadingRouteOrLink: Boolean = false,
     val showPreferentialRateDialog: Boolean = false,
     val suggestedPreferentialRate: Double = 0.0,
@@ -144,6 +151,10 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 partialTransferAmount = 0.0,
                 partialTransferAmountInput = "",
                 partialCashAmountInput = "",
+                cashPaidAmount = 0.0,
+                cashPaidAmountInput = "",
+                cashPaidCurrency = CashPaymentCurrency.NIO,
+                changeProvider = ChangeProvider.STORE,
                 manualAdjustment = 0.0,
                 customTotalOverride = null,
                 frozenDestination = null,
@@ -284,14 +295,47 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 state.partialTransferAmount.coerceIn(0.0, grandTotal.coerceAtLeast(0.0))
             }
             val cashRemaining = (grandTotal - initialTransfer).coerceAtLeast(0.0)
+            val clearCashPaid = method == PaymentMethodType.TRANSFER || method == PaymentMethodType.POS
             state.copy(
                 selectedPaymentMethod = method,
                 isPaymentPendingOnDelivery = pending,
                 partialTransferAmount = if (method == PaymentMethodType.MIXED) initialTransfer else state.partialTransferAmount,
                 partialTransferAmountInput = if (method == PaymentMethodType.MIXED && initialTransfer > 0.0) formatCleanAmount(initialTransfer) else state.partialTransferAmountInput,
-                partialCashAmountInput = if (method == PaymentMethodType.MIXED && grandTotal > 0.0) formatCleanAmount(cashRemaining) else state.partialCashAmountInput
+                partialCashAmountInput = if (method == PaymentMethodType.MIXED && grandTotal > 0.0) formatCleanAmount(cashRemaining) else state.partialCashAmountInput,
+                cashPaidAmount = if (clearCashPaid) 0.0 else state.cashPaidAmount,
+                cashPaidAmountInput = if (clearCashPaid) "" else state.cashPaidAmountInput
             )
         }
+    }
+
+    fun onCashPaidAmountChanged(newInput: String) {
+        val clean = newInput.replace(",", ".").trim()
+        val parsed = clean.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        _uiState.update { state ->
+            state.copy(
+                cashPaidAmountInput = newInput,
+                cashPaidAmount = parsed
+            )
+        }
+    }
+
+    fun selectCashPaidCurrency(currency: CashPaymentCurrency) {
+        _uiState.update { state ->
+            if (state.cashPaidCurrency == currency) state
+            else state.copy(
+                cashPaidCurrency = currency,
+                cashPaidAmount = 0.0,
+                cashPaidAmountInput = ""
+            )
+        }
+    }
+
+    fun selectChangeProvider(provider: ChangeProvider) {
+        _uiState.update { it.copy(changeProvider = provider) }
+    }
+
+    fun clearCashPaidDetails() {
+        _uiState.update { it.copy(cashPaidAmount = 0.0, cashPaidAmountInput = "") }
     }
 
     fun onPartialTransferAmountChanged(newInput: String) {
@@ -711,10 +755,34 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val productAmt = state.productAmount
         val totalAmount = productAmt + deliveryFee
 
-        val mixedSettlement = calculateMixedPaymentSettlement(
+        val baseMixedSettlement = calculateMixedPaymentSettlement(
             productAmount = productAmt,
             deliveryFee = deliveryFee,
             partialTransferAmount = state.partialTransferAmount
+        )
+
+        val cashToCollectForChange = when (state.selectedPaymentMethod) {
+            PaymentMethodType.CASH -> totalAmount
+            PaymentMethodType.MIXED -> baseMixedSettlement.cashToCollect
+            else -> 0.0
+        }
+
+        val changeDetails = if ((state.selectedPaymentMethod == PaymentMethodType.CASH || state.selectedPaymentMethod == PaymentMethodType.MIXED) && state.cashPaidAmount > 0.009) {
+            calculateCashChange(
+                cashToCollectInBase = cashToCollectForChange,
+                paidAmount = state.cashPaidAmount,
+                paidCurrency = state.cashPaidCurrency,
+                baseCurrencySymbol = state.config.currencySymbol,
+                exchangeRate = state.config.usdExchangeRate,
+                requestedChangeProvider = state.changeProvider
+            )
+        } else null
+
+        val mixedSettlement = calculateMixedPaymentSettlement(
+            productAmount = productAmt,
+            deliveryFee = deliveryFee,
+            partialTransferAmount = state.partialTransferAmount,
+            storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
         )
 
         val settlementNote = RoutingAndFareCalculator.buildDriverSettlementNote(
@@ -724,13 +792,21 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             deliveryFee = deliveryFee,
             currencySymbol = state.config.currencySymbol,
             isPaymentPendingOnDelivery = state.isPaymentPendingOnDelivery,
-            partialTransferAmount = state.partialTransferAmount
+            partialTransferAmount = state.partialTransferAmount,
+            cashPaidAmount = state.cashPaidAmount,
+            cashPaidCurrency = state.cashPaidCurrency,
+            usdExchangeRate = state.config.usdExchangeRate,
+            changeProvider = state.changeProvider
         )
 
         val surchargesList = mutableListOf<String>()
         if (productAmt > 0) surchargesList.add("Mercadería: ${state.config.currencySymbol}${productAmt.toInt()}")
         if (state.selectedPaymentMethod == PaymentMethodType.MIXED) {
             surchargesList.add("Abono Transf: ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} / Efectivo: ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}")
+        }
+        if (changeDetails != null && changeDetails.hasChangeDue) {
+            val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
+            surchargesList.add("Cambio: ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)")
         }
         if (quote.offHoursApplied) surchargesList.add("Recargo nocturno")
         if (quote.holidayApplied) surchargesList.add("Día festivo")
@@ -777,10 +853,22 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             paymentMethod = state.selectedPaymentMethod,
             transferBank = state.selectedTransferBank.displayName,
             paymentDetail = when (state.selectedPaymentMethod) {
-                PaymentMethodType.CASH -> "Cobro Efectivo: ${state.config.currencySymbol} ${totalAmount.toInt()}"
+                PaymentMethodType.CASH -> {
+                    val base = "Cobro Efectivo: ${RoutingAndFareCalculator.formatMoney(totalAmount, state.config.currencySymbol)}"
+                    if (changeDetails != null && changeDetails.hasChangeDue) {
+                        val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
+                        "$base · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
+                    } else base
+                }
                 PaymentMethodType.TRANSFER -> "Transf. ${state.selectedTransferBank.displayName} (${state.config.currencySymbol} ${totalAmount.toInt()})"
                 PaymentMethodType.POS -> "POS Tarjeta (${state.config.currencySymbol} ${totalAmount.toInt()})"
-                PaymentMethodType.MIXED -> "Transf. ${state.selectedTransferBank.displayName} ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} + Efectivo ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}"
+                PaymentMethodType.MIXED -> {
+                    val base = "Transf. ${state.selectedTransferBank.displayName} ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} + Efectivo ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}"
+                    if (changeDetails != null && changeDetails.hasChangeDue) {
+                        val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
+                        "$base · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
+                    } else base
+                }
             },
             receiptId = "#${state.currentReceiptCode}",
             destinationLat = dest.coordinate.latitude,
@@ -801,7 +889,13 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             driverPaidAt = autoPaidLabel,
             isPaymentPendingOnDelivery = state.isPaymentPendingOnDelivery,
             partialTransferAmount = if (state.selectedPaymentMethod == PaymentMethodType.MIXED) mixedSettlement.transferAmount else 0.0,
-            partialCashAmount = if (state.selectedPaymentMethod == PaymentMethodType.MIXED) mixedSettlement.cashToCollect else 0.0
+            partialCashAmount = if (state.selectedPaymentMethod == PaymentMethodType.MIXED) mixedSettlement.cashToCollect else 0.0,
+            cashPaidAmount = changeDetails?.paidAmount ?: 0.0,
+            cashPaidCurrency = state.cashPaidCurrency,
+            exchangeRateUsed = state.config.usdExchangeRate,
+            changeProvider = changeDetails?.effectiveChangeProvider ?: ChangeProvider.NONE,
+            changeAmount = changeDetails?.changeDueInBase ?: 0.0,
+            storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
         )
 
         val updatedHistory = listOf(record) + state.history
@@ -865,6 +959,10 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 partialTransferAmount = record.effectiveTransferAmount,
                 partialTransferAmountInput = if (record.paymentMethod == PaymentMethodType.MIXED && record.effectiveTransferAmount > 0) formatCleanAmount(record.effectiveTransferAmount) else "",
                 partialCashAmountInput = if (record.paymentMethod == PaymentMethodType.MIXED && record.effectiveCashToCollect > 0) formatCleanAmount(record.effectiveCashToCollect) else "",
+                cashPaidAmount = record.cashPaidAmount,
+                cashPaidAmountInput = if (record.cashPaidAmount > 0.0) formatCleanAmount(record.cashPaidAmount) else "",
+                cashPaidCurrency = record.cashPaidCurrency,
+                changeProvider = if (record.changeProvider == ChangeProvider.NONE) ChangeProvider.STORE else record.changeProvider,
                 selectedPaymentMethod = record.paymentMethod,
                 selectedTransferBank = restoredBank,
                 selectedCourier = restoredCourier,

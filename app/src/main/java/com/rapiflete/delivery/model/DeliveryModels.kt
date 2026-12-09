@@ -77,6 +77,97 @@ enum class PaymentMethodType(val label: String, val badgeLabel: String) {
     MIXED("Mixto / Parcial", "Pago Mixto")
 }
 
+enum class CashPaymentCurrency(val symbol: String, val code: String, val displayName: String) {
+    NIO("C$", "NIO", "Córdobas (C$)"),
+    USD("$", "USD", "Dólares ($)")
+}
+
+enum class ChangeProvider(val label: String, val shortLabel: String) {
+    NONE("Sin cambio / Pago exacto", "Exacto"),
+    STORE("Tienda entrega cambio al motorizado", "Cambio de Tienda"),
+    DRIVER("Motorizado pone el cambio", "Cambio Motorizado")
+}
+
+private fun roundToCents(value: Double): Double = kotlin.math.round(value * 100.0) / 100.0
+
+data class CashChangeDetails(
+    val cashToCollectInBase: Double,
+    val paidAmount: Double,
+    val paidCurrency: CashPaymentCurrency,
+    val baseCurrency: CashPaymentCurrency,
+    val exchangeRate: Double,
+    val equivalentPaidInBase: Double,
+    val changeDueInBase: Double,
+    val shortfallInBase: Double,
+    val effectiveChangeProvider: ChangeProvider,
+    val storeChangeAdvanceInBase: Double
+) {
+    val hasCashPaymentSpecified: Boolean get() = paidAmount > 0.009
+    val isForeignCurrencyPayment: Boolean get() = paidCurrency != baseCurrency
+    val isInsufficient: Boolean get() = hasCashPaymentSpecified && shortfallInBase > 0.009
+    val hasChangeDue: Boolean get() = hasCashPaymentSpecified && changeDueInBase > 0.009
+    val isExactPayment: Boolean get() = hasCashPaymentSpecified && !isInsufficient && !hasChangeDue
+}
+
+fun calculateCashChange(
+    cashToCollectInBase: Double,
+    paidAmount: Double,
+    paidCurrency: CashPaymentCurrency,
+    baseCurrencySymbol: String = "C$",
+    exchangeRate: Double = 36.60,
+    requestedChangeProvider: ChangeProvider = ChangeProvider.STORE
+): CashChangeDetails {
+    val baseCurrency = if (baseCurrencySymbol.trim() == "$") CashPaymentCurrency.USD else CashPaymentCurrency.NIO
+    val safeRate = if (exchangeRate > 0.0) exchangeRate else 36.60
+    val safeCollect = roundToCents(cashToCollectInBase.coerceAtLeast(0.0))
+    val safePaid = roundToCents(paidAmount.coerceAtLeast(0.0))
+
+    if (safePaid <= 0.009) {
+        return CashChangeDetails(
+            cashToCollectInBase = safeCollect,
+            paidAmount = 0.0,
+            paidCurrency = paidCurrency,
+            baseCurrency = baseCurrency,
+            exchangeRate = safeRate,
+            equivalentPaidInBase = 0.0,
+            changeDueInBase = 0.0,
+            shortfallInBase = 0.0,
+            effectiveChangeProvider = ChangeProvider.NONE,
+            storeChangeAdvanceInBase = 0.0
+        )
+    }
+
+    val equivBase = roundToCents(
+        when {
+            paidCurrency == baseCurrency -> safePaid
+            baseCurrency == CashPaymentCurrency.NIO && paidCurrency == CashPaymentCurrency.USD -> safePaid * safeRate
+            else -> safePaid / safeRate
+        }
+    )
+    val diff = roundToCents(equivBase - safeCollect)
+    val changeDue = if (diff > 0.009) diff else 0.0
+    val shortfall = if (diff < -0.009) -diff else 0.0
+    val effectiveProvider = if (changeDue > 0.009) {
+        if (requestedChangeProvider == ChangeProvider.NONE) ChangeProvider.STORE else requestedChangeProvider
+    } else {
+        ChangeProvider.NONE
+    }
+    val storeAdvance = if (effectiveProvider == ChangeProvider.STORE) changeDue else 0.0
+
+    return CashChangeDetails(
+        cashToCollectInBase = safeCollect,
+        paidAmount = safePaid,
+        paidCurrency = paidCurrency,
+        baseCurrency = baseCurrency,
+        exchangeRate = safeRate,
+        equivalentPaidInBase = equivBase,
+        changeDueInBase = changeDue,
+        shortfallInBase = shortfall,
+        effectiveChangeProvider = effectiveProvider,
+        storeChangeAdvanceInBase = storeAdvance
+    )
+}
+
 data class MixedPaymentSettlement(
     val grandTotal: Double,
     val deliveryFee: Double,
@@ -94,18 +185,22 @@ data class MixedPaymentSettlement(
 fun calculateMixedPaymentSettlement(
     productAmount: Double,
     deliveryFee: Double,
-    partialTransferAmount: Double
+    partialTransferAmount: Double,
+    storeChangeAdvance: Double = 0.0
 ): MixedPaymentSettlement {
-    val grandTotal = (productAmount.coerceAtLeast(0.0) + deliveryFee.coerceAtLeast(0.0)).coerceAtLeast(0.0)
-    val effectiveTransfer = partialTransferAmount.coerceIn(0.0, grandTotal)
-    val cashToCollect = (grandTotal - effectiveTransfer).coerceAtLeast(0.0)
-    val driverRetained = minOf(cashToCollect, deliveryFee.coerceAtLeast(0.0))
-    val storeOwedByDriver = (cashToCollect - driverRetained).coerceAtLeast(0.0)
-    val driverPendingFromStore = (deliveryFee.coerceAtLeast(0.0) - driverRetained).coerceAtLeast(0.0)
+    val safeProduct = productAmount.coerceAtLeast(0.0)
+    val safeFee = deliveryFee.coerceAtLeast(0.0)
+    val grandTotal = roundToCents((safeProduct + safeFee).coerceAtLeast(0.0))
+    val effectiveTransfer = roundToCents(partialTransferAmount.coerceIn(0.0, grandTotal))
+    val cashToCollect = roundToCents((grandTotal - effectiveTransfer).coerceAtLeast(0.0))
+    val totalCashAvailableToDriver = roundToCents(cashToCollect + storeChangeAdvance.coerceAtLeast(0.0))
+    val driverRetained = roundToCents(minOf(totalCashAvailableToDriver, safeFee))
+    val storeOwedByDriver = roundToCents((totalCashAvailableToDriver - driverRetained).coerceAtLeast(0.0))
+    val driverPendingFromStore = roundToCents((safeFee - driverRetained).coerceAtLeast(0.0))
     return MixedPaymentSettlement(
         grandTotal = grandTotal,
-        deliveryFee = deliveryFee.coerceAtLeast(0.0),
-        productAmount = productAmount.coerceAtLeast(0.0),
+        deliveryFee = safeFee,
+        productAmount = safeProduct,
         transferAmount = effectiveTransfer,
         cashToCollect = cashToCollect,
         driverRetainedFromCash = driverRetained,
@@ -185,6 +280,7 @@ const val DEFAULT_CUSTOMER_MESSAGE_TEMPLATE = """🛵 *COTIZACIÓN DE ENVÍO - {
 {tarifa_envio}
 ────────────────────
 💰 *{total}*
+💵 *Pago y cambio:* {cambio_cliente}
 ⏰ *Horarios de atención:* {horarios_atencion}"""
 
 const val DEFAULT_DRIVER_DISPATCH_TEMPLATE = """📦 *DESPACHO DE ENVÍO - COLORSHOP DELIVERY*
@@ -206,6 +302,7 @@ const val DEFAULT_DRIVER_DISPATCH_TEMPLATE = """📦 *DESPACHO DE ENVÍO - COLOR
 • Total a Cobrar: {total}
 • Método de Pago: {metodo_pago}
 • Banco: {banco}
+• Pago y Cambio: {cambio_cliente}
 👉 *Liquidación:* {liquidacion_motorizado}"""
 
 data class StoreAndPricingConfig(
@@ -215,6 +312,7 @@ data class StoreAndPricingConfig(
     val storeLat: Double = 12.158438,
     val storeLng: Double = -86.305688,
     val currencySymbol: String = "C$",
+    val usdExchangeRate: Double = 36.60,
     val minimumFare: Double = 40.0,
     val includedKmInMinimum: Double = 2.0,
     val costPerExtraKm: Double = 10.0,
@@ -324,8 +422,17 @@ data class SavedQuoteRecord(
     val driverPaidAt: String = "",
     val isPaymentPendingOnDelivery: Boolean = false,
     val partialTransferAmount: Double = 0.0,
-    val partialCashAmount: Double = 0.0
+    val partialCashAmount: Double = 0.0,
+    val cashPaidAmount: Double = 0.0,
+    val cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+    val exchangeRateUsed: Double = 36.60,
+    val changeProvider: ChangeProvider = ChangeProvider.NONE,
+    val changeAmount: Double = 0.0,
+    val storeChangeAdvance: Double = 0.0
 ) {
+    val effectiveStoreChangeAdvance: Double
+        get() = if (changeProvider == ChangeProvider.STORE && storeChangeAdvance > 0.009) storeChangeAdvance else 0.0
+
     val effectiveTransferAmount: Double
         get() = when (paymentMethod) {
             PaymentMethodType.MIXED -> partialTransferAmount.coerceIn(0.0, totalAmount.coerceAtLeast(0.0))
@@ -348,7 +455,9 @@ data class SavedQuoteRecord(
 
     val driverCashRetained: Double
         get() = when (paymentMethod) {
-            PaymentMethodType.CASH, PaymentMethodType.MIXED -> minOf(effectiveCashToCollect, deliveryFee.coerceAtLeast(0.0))
+            PaymentMethodType.CASH, PaymentMethodType.MIXED -> roundToCents(
+                minOf(effectiveCashToCollect + effectiveStoreChangeAdvance, deliveryFee.coerceAtLeast(0.0))
+            )
             PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
         }
 
@@ -356,13 +465,13 @@ data class SavedQuoteRecord(
         get() = when (paymentMethod) {
             PaymentMethodType.CASH -> 0.0
             PaymentMethodType.TRANSFER, PaymentMethodType.POS -> deliveryFee.coerceAtLeast(0.0)
-            PaymentMethodType.MIXED -> (deliveryFee.coerceAtLeast(0.0) - driverCashRetained).coerceAtLeast(0.0)
+            PaymentMethodType.MIXED -> roundToCents((deliveryFee.coerceAtLeast(0.0) - driverCashRetained).coerceAtLeast(0.0))
         }
 
     val storeCashOwedByDriver: Double
         get() = when (paymentMethod) {
-            PaymentMethodType.CASH -> productAmount.coerceAtLeast(0.0)
+            PaymentMethodType.CASH -> roundToCents(productAmount.coerceAtLeast(0.0) + effectiveStoreChangeAdvance)
             PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
-            PaymentMethodType.MIXED -> (effectiveCashToCollect - driverCashRetained).coerceAtLeast(0.0)
+            PaymentMethodType.MIXED -> roundToCents(((effectiveCashToCollect + effectiveStoreChangeAdvance) - driverCashRetained).coerceAtLeast(0.0))
         }
 }

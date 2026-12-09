@@ -1,5 +1,8 @@
 package com.rapiflete.delivery.util
 
+import com.rapiflete.delivery.model.CashChangeDetails
+import com.rapiflete.delivery.model.CashPaymentCurrency
+import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.DistanceCalculationMode
 import com.rapiflete.delivery.model.FrozenDestination
@@ -12,6 +15,7 @@ import com.rapiflete.delivery.model.SpecialZoneRule
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.SurchargeType
 import com.rapiflete.delivery.model.TransferBankType
+import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -309,11 +313,51 @@ object RoutingAndFareCalculator {
     }
 
     fun formatMoney(amount: Double, currencySymbol: String): String {
-        val isWhole = amount % 1.0 == 0.0
+        val rounded = kotlin.math.round(amount * 100.0) / 100.0
+        val whole = rounded.toLong()
+        val isWhole = kotlin.math.abs(rounded - whole.toDouble()) < 0.005
         return if (isWhole) {
-            "$currencySymbol ${amount.toInt()}"
+            "$currencySymbol $whole"
         } else {
-            String.format(Locale.US, "%s %.2f", currencySymbol, amount)
+            String.format(Locale.US, "%s %.2f", currencySymbol, rounded)
+        }
+    }
+
+    fun formatCashPaidDisplay(details: CashChangeDetails, currencySymbol: String): String {
+        val paidStr = formatMoney(details.paidAmount, details.paidCurrency.symbol)
+        return if (details.isForeignCurrencyPayment) {
+            val rateStr = String.format(Locale.US, "%.2f", details.exchangeRate)
+            "$paidStr (equiv. ${formatMoney(details.equivalentPaidInBase, currencySymbol)} al T/C $rateStr)"
+        } else {
+            paidStr
+        }
+    }
+
+    fun formatCashChangeForCustomer(details: CashChangeDetails, currencySymbol: String): String {
+        if (!details.hasCashPaymentSpecified) return ""
+        val paidDisplay = formatCashPaidDisplay(details, currencySymbol)
+        return when {
+            details.hasChangeDue -> "Paga con $paidDisplay • Cambio a recibir: ${formatMoney(details.changeDueInBase, currencySymbol)}"
+            details.isExactPayment -> "Paga con $paidDisplay • Pago exacto"
+            else -> "Paga con $paidDisplay (faltan ${formatMoney(details.shortfallInBase, currencySymbol)})"
+        }
+    }
+
+    fun formatCashChangeForDriver(details: CashChangeDetails, currencySymbol: String): String {
+        if (!details.hasCashPaymentSpecified) return ""
+        val paidDisplay = formatCashPaidDisplay(details, currencySymbol)
+        return when {
+            details.hasChangeDue -> {
+                val changeStr = formatMoney(details.changeDueInBase, currencySymbol)
+                val providerText = if (details.effectiveChangeProvider == ChangeProvider.STORE) {
+                    "🏪 Tienda entrega $changeStr de cambio al motorizado"
+                } else {
+                    "🛵 Cambio lo pone el motorizado"
+                }
+                "Cliente paga con $paidDisplay → Entregar cambio: *$changeStr* ($providerText)"
+            }
+            details.isExactPayment -> "Cliente paga con $paidDisplay — Pago exacto (sin cambio)"
+            else -> "Cliente paga con $paidDisplay (faltan ${formatMoney(details.shortfallInBase, currencySymbol)} por completar)"
         }
     }
 
@@ -389,15 +433,35 @@ object RoutingAndFareCalculator {
         productAmount: Double = 0.0,
         isPaymentPendingOnDelivery: Boolean = false,
         receiptCode: String = "",
-        partialTransferAmount: Double = 0.0
+        partialTransferAmount: Double = 0.0,
+        cashPaidAmount: Double = 0.0,
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+        changeProvider: ChangeProvider = ChangeProvider.NONE
     ): String {
+        val cur = config.currencySymbol
+        val deliveryFee = quote.effectiveTotal
+        val grandTotal = productAmount + deliveryFee
+        val mixed = if (paymentMethod == PaymentMethodType.MIXED) {
+            calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+        } else null
+        val cashToCollectForChange = when (paymentMethod) {
+            PaymentMethodType.CASH -> grandTotal
+            PaymentMethodType.MIXED -> mixed?.cashToCollect ?: 0.0
+            else -> 0.0
+        }
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+            calculateCashChange(
+                cashToCollectInBase = cashToCollectForChange,
+                paidAmount = cashPaidAmount,
+                paidCurrency = cashPaidCurrency,
+                baseCurrencySymbol = cur,
+                exchangeRate = config.usdExchangeRate,
+                requestedChangeProvider = changeProvider
+            )
+        } else null
+        val customerChangeText = changeDetails?.let { formatCashChangeForCustomer(it, cur) }.orEmpty()
+
         if (config.customerMessageTemplate.isNotBlank()) {
-            val cur = config.currencySymbol
-            val deliveryFee = quote.effectiveTotal
-            val grandTotal = productAmount + deliveryFee
-            val mixed = if (paymentMethod == PaymentMethodType.MIXED) {
-                calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
-            } else null
             val mapUrl = destination.coordinate.toStaticGoogleMapsUrl()
             val destLabelClean = destination.label
                 .replace("congelada", "", ignoreCase = true)
@@ -512,6 +576,7 @@ object RoutingAndFareCalculator {
                 "total" to totalString,
                 "abono_transferencia" to (mixed?.let { formatMoney(it.transferAmount, cur) } ?: ""),
                 "efectivo_pendiente" to (mixed?.let { formatMoney(it.cashToCollect, cur) } ?: ""),
+                "cambio_cliente" to customerChangeText,
                 "metodo_pago" to paymentMethodText,
                 "banco" to bankText,
                 "repartidor" to courierName,
@@ -521,12 +586,20 @@ object RoutingAndFareCalculator {
                 "codigo_recibo" to receiptCode.trim()
             )
 
-            return resolveTemplate(config.customerMessageTemplate, variables)
+            val resolved = resolveTemplate(config.customerMessageTemplate, variables)
+            return if (customerChangeText.isNotBlank() && !config.customerMessageTemplate.contains("{cambio_cliente}", ignoreCase = true)) {
+                val changeLine = "💵 *Pago y cambio:* $customerChangeText"
+                val schedulePrefix = "⏰ *Horarios de atención:*"
+                if (resolved.contains(schedulePrefix)) {
+                    resolved.replace(schedulePrefix, "$changeLine\n$schedulePrefix")
+                } else {
+                    "$resolved\n$changeLine"
+                }
+            } else {
+                resolved
+            }
         }
 
-        val cur = config.currencySymbol
-        val deliveryFee = quote.effectiveTotal
-        val grandTotal = productAmount + deliveryFee
         val sb = StringBuilder()
         sb.appendLine("🛵 *COTIZACIÓN DE ENVÍO - COLORSHOP DELIVERY*")
         if (customerNote.isNotBlank()) {
@@ -643,6 +716,9 @@ object RoutingAndFareCalculator {
             sb.appendLine("────────────────────")
             sb.appendLine("💰 *TOTAL ENVÍO: ${formatMoney(deliveryFee, cur)}*")
         }
+        if (customerChangeText.isNotBlank()) {
+            sb.appendLine("💵 *Pago y cambio:* $customerChangeText")
+        }
         val scheduleSummary = buildScheduleSummaryLine(config)
         if (scheduleSummary.isNotBlank()) {
             sb.append("⏰ *Horarios de atención:* $scheduleSummary")
@@ -660,13 +736,46 @@ object RoutingAndFareCalculator {
         deliveryFee: Double,
         currencySymbol: String,
         isPaymentPendingOnDelivery: Boolean = false,
-        partialTransferAmount: Double = 0.0
+        partialTransferAmount: Double = 0.0,
+        cashPaidAmount: Double = 0.0,
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+        usdExchangeRate: Double = 36.60,
+        changeProvider: ChangeProvider = ChangeProvider.NONE
     ): String {
         val cur = currencySymbol
         val grandTotal = productAmount + deliveryFee
         return when (paymentMethod) {
             PaymentMethodType.CASH -> {
-                "💵 Cobro Efectivo: Cobrar ${formatMoney(grandTotal, cur)}. Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda por mercadería: ${formatMoney(productAmount, cur)} (al final del día o mañana)."
+                val changeDetails = if (cashPaidAmount > 0.009) {
+                    calculateCashChange(
+                        cashToCollectInBase = grandTotal,
+                        paidAmount = cashPaidAmount,
+                        paidCurrency = cashPaidCurrency,
+                        baseCurrencySymbol = cur,
+                        exchangeRate = usdExchangeRate,
+                        requestedChangeProvider = changeProvider
+                    )
+                } else null
+                when {
+                    changeDetails != null && changeDetails.storeChangeAdvanceInBase > 0.009 -> {
+                        val paidDisplay = formatCashPaidDisplay(changeDetails, cur)
+                        val changeStr = formatMoney(changeDetails.changeDueInBase, cur)
+                        val totalStoreDeposit = productAmount + changeDetails.storeChangeAdvanceInBase
+                        "💵 Cobro Efectivo: Cliente paga con $paidDisplay (Cobro: ${formatMoney(grandTotal, cur)}). Entregar cambio de $changeStr (adelantado por tienda). Te descuentas tu envío (${formatMoney(deliveryFee, cur)}) y depositas a tienda ${formatMoney(totalStoreDeposit, cur)} (Mercadería ${formatMoney(productAmount, cur)} + Cambio tienda $changeStr)."
+                    }
+                    changeDetails != null && changeDetails.hasChangeDue && changeDetails.effectiveChangeProvider == ChangeProvider.DRIVER -> {
+                        val paidDisplay = formatCashPaidDisplay(changeDetails, cur)
+                        val changeStr = formatMoney(changeDetails.changeDueInBase, cur)
+                        "💵 Cobro Efectivo: Cliente paga con $paidDisplay (Cobro: ${formatMoney(grandTotal, cur)}). Entregas cambio de $changeStr de tu caja. Te descuentas tu envío (${formatMoney(deliveryFee, cur)}) y depositas a tienda por mercadería: ${formatMoney(productAmount, cur)}."
+                    }
+                    changeDetails != null && changeDetails.hasCashPaymentSpecified -> {
+                        val paidDisplay = formatCashPaidDisplay(changeDetails, cur)
+                        "💵 Cobro Efectivo: Cobrar ${formatMoney(grandTotal, cur)} (Cliente paga con $paidDisplay). Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda por mercadería: ${formatMoney(productAmount, cur)} (al final del día o mañana)."
+                    }
+                    else -> {
+                        "💵 Cobro Efectivo: Cobrar ${formatMoney(grandTotal, cur)}. Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda por mercadería: ${formatMoney(productAmount, cur)} (al final del día o mañana)."
+                    }
+                }
             }
             PaymentMethodType.TRANSFER -> {
                 if (isPaymentPendingOnDelivery) {
@@ -683,14 +792,33 @@ object RoutingAndFareCalculator {
                 }
             }
             PaymentMethodType.MIXED -> {
-                val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+                val baseMixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+                val changeDetails = if (cashPaidAmount > 0.009) {
+                    calculateCashChange(
+                        cashToCollectInBase = baseMixed.cashToCollect,
+                        paidAmount = cashPaidAmount,
+                        paidCurrency = cashPaidCurrency,
+                        baseCurrencySymbol = cur,
+                        exchangeRate = usdExchangeRate,
+                        requestedChangeProvider = changeProvider
+                    )
+                } else null
+                val storeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
+                val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount, storeAdvance)
                 val transferStatus = if (isPaymentPendingOnDelivery) "PENDIENTE (verificar comprobante)" else "ya acreditada"
-                if (mixed.storeOwedByDriver > 0.009) {
-                    "🔄 Pago Mixto (${transferBank.displayName} $transferStatus: ${formatMoney(mixed.transferAmount, cur)} + Efectivo: ${formatMoney(mixed.cashToCollect, cur)}): Cobrar en efectivo ${formatMoney(mixed.cashToCollect, cur)} al cliente. Te descuentas tu envío completo (${formatMoney(deliveryFee, cur)}) y depositas a tienda el restante de ${formatMoney(mixed.storeOwedByDriver, cur)}."
-                } else if (mixed.storeOwedByDriver <= 0.009 && mixed.driverPendingFromStore <= 0.009) {
-                    "🔄 Pago Mixto (${transferBank.displayName} $transferStatus: ${formatMoney(mixed.transferAmount, cur)} + Efectivo: ${formatMoney(mixed.cashToCollect, cur)}): Cobrar en efectivo ${formatMoney(mixed.cashToCollect, cur)} al cliente. Te quedas con ese monto exacto para cubrir tu envío (${formatMoney(deliveryFee, cur)}). Cuentas saldadas (Depositar a tienda: ${formatMoney(0.0, cur)})."
+                val advanceNote = if (storeAdvance > 0.009) {
+                    " + Cambio adelantado por tienda: ${formatMoney(storeAdvance, cur)}"
+                } else if (changeDetails != null && changeDetails.hasChangeDue && changeDetails.effectiveChangeProvider == ChangeProvider.DRIVER) {
+                    " (Cambio ${formatMoney(changeDetails.changeDueInBase, cur)} lo pone el motorizado)"
                 } else {
-                    "🔄 Pago Mixto (${transferBank.displayName} $transferStatus: ${formatMoney(mixed.transferAmount, cur)} + Efectivo: ${formatMoney(mixed.cashToCollect, cur)}): Cobrar en efectivo ${formatMoney(mixed.cashToCollect, cur)} al cliente y conservarlo como parte de tu envío. La tienda ColorShop te pagará el saldo restante de tu envío (${formatMoney(mixed.driverPendingFromStore, cur)})."
+                    ""
+                }
+                if (mixed.storeOwedByDriver > 0.009) {
+                    "🔄 Pago Mixto (${transferBank.displayName} $transferStatus: ${formatMoney(mixed.transferAmount, cur)} + Efectivo: ${formatMoney(mixed.cashToCollect, cur)}$advanceNote): Cobrar en efectivo ${formatMoney(mixed.cashToCollect, cur)} al cliente. Te descuentas tu envío completo (${formatMoney(deliveryFee, cur)}) y depositas a tienda el restante de ${formatMoney(mixed.storeOwedByDriver, cur)}."
+                } else if (mixed.storeOwedByDriver <= 0.009 && mixed.driverPendingFromStore <= 0.009) {
+                    "🔄 Pago Mixto (${transferBank.displayName} $transferStatus: ${formatMoney(mixed.transferAmount, cur)} + Efectivo: ${formatMoney(mixed.cashToCollect, cur)}$advanceNote): Cobrar en efectivo ${formatMoney(mixed.cashToCollect, cur)} al cliente. Te quedas con ese monto exacto para cubrir tu envío (${formatMoney(deliveryFee, cur)}). Cuentas saldadas (Depositar a tienda: ${formatMoney(0.0, cur)})."
+                } else {
+                    "🔄 Pago Mixto (${transferBank.displayName} $transferStatus: ${formatMoney(mixed.transferAmount, cur)} + Efectivo: ${formatMoney(mixed.cashToCollect, cur)}$advanceNote): Cobrar en efectivo ${formatMoney(mixed.cashToCollect, cur)} al cliente y conservarlo como parte de tu envío. La tienda ColorShop te pagará el saldo restante de tu envío (${formatMoney(mixed.driverPendingFromStore, cur)})."
                 }
             }
         }
@@ -717,12 +845,36 @@ object RoutingAndFareCalculator {
         courier: CourierDriver? = null,
         isPaymentPendingOnDelivery: Boolean = false,
         receiptCode: String = "",
-        partialTransferAmount: Double = 0.0
+        partialTransferAmount: Double = 0.0,
+        cashPaidAmount: Double = 0.0,
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+        changeProvider: ChangeProvider = ChangeProvider.NONE
     ): String {
+        val cur = config.currencySymbol
+        val deliveryFee = quote.effectiveTotal
+        val grandTotal = productAmount + deliveryFee
+        val baseMixed = if (paymentMethod == PaymentMethodType.MIXED) {
+            calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+        } else null
+        val cashToCollectForChange = when (paymentMethod) {
+            PaymentMethodType.CASH -> grandTotal
+            PaymentMethodType.MIXED -> baseMixed?.cashToCollect ?: 0.0
+            else -> 0.0
+        }
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+            calculateCashChange(
+                cashToCollectInBase = cashToCollectForChange,
+                paidAmount = cashPaidAmount,
+                paidCurrency = cashPaidCurrency,
+                baseCurrencySymbol = cur,
+                exchangeRate = config.usdExchangeRate,
+                requestedChangeProvider = changeProvider
+            )
+        } else null
+        val storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
+        val driverChangeText = changeDetails?.let { formatCashChangeForDriver(it, cur) }.orEmpty()
+
         if (config.driverDispatchTemplate.isNotBlank()) {
-            val cur = config.currencySymbol
-            val deliveryFee = quote.effectiveTotal
-            val grandTotal = productAmount + deliveryFee
             val mapUrl = destination.coordinate.toStaticGoogleMapsUrl()
             val driverDestLabelClean = destination.label
                 .replace("congelada", "", ignoreCase = true)
@@ -760,7 +912,12 @@ object RoutingAndFareCalculator {
 
             val settlementText = when (paymentMethod) {
                 PaymentMethodType.CASH -> {
-                    "Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda por mercadería: *${formatMoney(productAmount, cur)}* (al final del día o mañana)."
+                    if (storeChangeAdvance > 0.009) {
+                        val totalDeposit = productAmount + storeChangeAdvance
+                        "Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda: *${formatMoney(totalDeposit, cur)}* (Mercadería ${formatMoney(productAmount, cur)} + Cambio entregado por tienda ${formatMoney(storeChangeAdvance, cur)})."
+                    } else {
+                        "Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda por mercadería: *${formatMoney(productAmount, cur)}* (al final del día o mañana)."
+                    }
                 }
                 PaymentMethodType.TRANSFER -> {
                     if (isPaymentPendingOnDelivery) {
@@ -777,11 +934,14 @@ object RoutingAndFareCalculator {
                     }
                 }
                 PaymentMethodType.MIXED -> {
-                    val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+                    val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount, storeChangeAdvance)
+                    val advanceNote = if (storeChangeAdvance > 0.009) {
+                        " (incluyendo ${formatMoney(storeChangeAdvance, cur)} de cambio entregado por tienda)"
+                    } else ""
                     if (mixed.storeOwedByDriver > 0.009) {
-                        "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente. Te descuentas tu envío completo (${formatMoney(deliveryFee, cur)}) y depositas a tienda el restante: *${formatMoney(mixed.storeOwedByDriver, cur)}*."
+                        "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente. Te descuentas tu envío completo (${formatMoney(deliveryFee, cur)}) y depositas a tienda el restante: *${formatMoney(mixed.storeOwedByDriver, cur)}*$advanceNote."
                     } else if (mixed.storeOwedByDriver <= 0.009 && mixed.driverPendingFromStore <= 0.009) {
-                        "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente y te lo quedas para cubrir tu envío (${formatMoney(deliveryFee, cur)}). No debes depositar efectivo a tienda (${formatMoney(0.0, cur)})."
+                        "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente y te lo quedas para cubrir tu envío (${formatMoney(deliveryFee, cur)}). No debes depositar efectivo a tienda (${formatMoney(0.0, cur)})$advanceNote."
                     } else {
                         "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente como parte de tu envío (${formatMoney(deliveryFee, cur)}). No depositas nada a tienda y ColorShop te pagará el saldo restante de tu envío: *${formatMoney(mixed.driverPendingFromStore, cur)}*."
                     }
@@ -827,6 +987,7 @@ object RoutingAndFareCalculator {
                 "total" to totalText,
                 "metodo_pago" to paymentMethodText,
                 "banco" to bankText,
+                "cambio_cliente" to driverChangeText,
                 "liquidacion_motorizado" to settlementText,
                 "repartidor" to (courier?.name ?: ""),
                 "placa_repartidor" to (courier?.plate ?: ""),
@@ -834,12 +995,20 @@ object RoutingAndFareCalculator {
                 "codigo_recibo" to receiptCode.trim()
             )
 
-            return resolveTemplate(config.driverDispatchTemplate, variables)
+            val resolved = resolveTemplate(config.driverDispatchTemplate, variables)
+            return if (driverChangeText.isNotBlank() && !config.driverDispatchTemplate.contains("{cambio_cliente}", ignoreCase = true)) {
+                val changeLine = "• *Pago y Cambio:* $driverChangeText"
+                val settlementMarker = "👉 *Liquidación:*"
+                if (resolved.contains(settlementMarker)) {
+                    resolved.replace(settlementMarker, "$changeLine\n$settlementMarker")
+                } else {
+                    "$resolved\n$changeLine"
+                }
+            } else {
+                resolved
+            }
         }
 
-        val cur = config.currencySymbol
-        val deliveryFee = quote.effectiveTotal
-        val grandTotal = productAmount + deliveryFee
         val sb = StringBuilder()
         sb.appendLine("📦 *DESPACHO DE ENVÍO - COLORSHOP DELIVERY*")
         if (customerNote.isNotBlank()) {
@@ -877,7 +1046,15 @@ object RoutingAndFareCalculator {
         when (paymentMethod) {
             PaymentMethodType.CASH -> {
                 sb.appendLine("• *Cobro al Cliente (Efectivo):* ${formatMoney(grandTotal, cur)}")
-                sb.appendLine("👉 *Liquidación:* Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda por mercadería: *${formatMoney(productAmount, cur)}* (al final del día o mañana).")
+                if (driverChangeText.isNotBlank()) {
+                    sb.appendLine("• *Pago y Cambio:* $driverChangeText")
+                }
+                if (storeChangeAdvance > 0.009) {
+                    val totalDeposit = productAmount + storeChangeAdvance
+                    sb.appendLine("👉 *Liquidación:* Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda: *${formatMoney(totalDeposit, cur)}* (Mercadería ${formatMoney(productAmount, cur)} + Cambio entregado por tienda ${formatMoney(storeChangeAdvance, cur)}).")
+                } else {
+                    sb.appendLine("👉 *Liquidación:* Te descuentas tu envío (${formatMoney(deliveryFee, cur)}). Depositar/liquidar a tienda por mercadería: *${formatMoney(productAmount, cur)}* (al final del día o mañana).")
+                }
             }
             PaymentMethodType.TRANSFER -> {
                 if (isPaymentPendingOnDelivery) {
@@ -898,16 +1075,22 @@ object RoutingAndFareCalculator {
                 }
             }
             PaymentMethodType.MIXED -> {
-                val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
+                val mixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount, storeChangeAdvance)
                 if (isPaymentPendingOnDelivery) {
                     sb.appendLine("• *Cobro al Cliente:* ${formatMoney(mixed.cashToCollect, cur)} en Efectivo + Verificar Transf. ${transferBank.displayName} por ${formatMoney(mixed.transferAmount, cur)} (Total pedido: ${formatMoney(grandTotal, cur)})")
                 } else {
                     sb.appendLine("• *Cobro al Cliente:* ${formatMoney(mixed.cashToCollect, cur)} EN EFECTIVO (Abonado por Transf. ${transferBank.displayName}: ${formatMoney(mixed.transferAmount, cur)} de ${formatMoney(grandTotal, cur)})")
                 }
+                if (driverChangeText.isNotBlank()) {
+                    sb.appendLine("• *Pago y Cambio:* $driverChangeText")
+                }
+                val advanceNote = if (storeChangeAdvance > 0.009) {
+                    " (incluyendo ${formatMoney(storeChangeAdvance, cur)} de cambio entregado por tienda)"
+                } else ""
                 val settlementDesc = if (mixed.storeOwedByDriver > 0.009) {
-                    "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente. Te descuentas tu envío completo (${formatMoney(deliveryFee, cur)}) y depositas a tienda el restante: *${formatMoney(mixed.storeOwedByDriver, cur)}*."
+                    "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente. Te descuentas tu envío completo (${formatMoney(deliveryFee, cur)}) y depositas a tienda el restante: *${formatMoney(mixed.storeOwedByDriver, cur)}*$advanceNote."
                 } else if (mixed.storeOwedByDriver <= 0.009 && mixed.driverPendingFromStore <= 0.009) {
-                    "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente y te lo quedas para cubrir tu envío (${formatMoney(deliveryFee, cur)}). No debes depositar efectivo a tienda (${formatMoney(0.0, cur)})."
+                    "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente y te lo quedas para cubrir tu envío (${formatMoney(deliveryFee, cur)}). No debes depositar efectivo a tienda (${formatMoney(0.0, cur)})$advanceNote."
                 } else {
                     "Cobras ${formatMoney(mixed.cashToCollect, cur)} en efectivo al cliente como parte de tu envío (${formatMoney(deliveryFee, cur)}). No depositas nada a tienda y ColorShop te pagará el saldo restante de tu envío: *${formatMoney(mixed.driverPendingFromStore, cur)}*."
                 }

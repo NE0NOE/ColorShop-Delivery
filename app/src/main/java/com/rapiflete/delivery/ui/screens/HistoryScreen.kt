@@ -87,6 +87,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.rapiflete.delivery.model.CashPaymentCurrency
+import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.GeoCoordinate
 import com.rapiflete.delivery.model.OrderStatus
@@ -104,6 +106,7 @@ import com.rapiflete.delivery.ui.theme.ColorShopSurfaceLow
 import com.rapiflete.delivery.ui.theme.ColorShopTertiaryBlue
 import com.rapiflete.delivery.ui.theme.ColorShopTertiaryFixed
 import com.rapiflete.delivery.util.ReceiptImageGenerator
+import com.rapiflete.delivery.util.RoutingAndFareCalculator
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -2071,6 +2074,75 @@ private fun TimelineHistoryItem(
                     }
                 }
 
+                // Detalle de pago en efectivo y cambio (Córdobas / Dólares y quién dio el cambio)
+                if (record.cashPaidAmount > 0.009) {
+                    val paidStr = RoutingAndFareCalculator.formatMoney(record.cashPaidAmount, record.cashPaidCurrency.symbol)
+                    val isForeign = record.cashPaidCurrency.symbol != record.currencySymbol
+                    val equivInBase = if (isForeign) {
+                        if (record.currencySymbol == "$" && record.cashPaidCurrency == CashPaymentCurrency.NIO) {
+                            record.cashPaidAmount / record.exchangeRateUsed.coerceAtLeast(0.01)
+                        } else {
+                            record.cashPaidAmount * record.exchangeRateUsed.coerceAtLeast(0.01)
+                        }
+                    } else record.cashPaidAmount
+                    val paidFull = if (isForeign) {
+                        "$paidStr (${RoutingAndFareCalculator.formatMoney(equivInBase, record.currencySymbol)} @ ${String.format(Locale.US, "%.2f", record.exchangeRateUsed)})"
+                    } else {
+                        paidStr
+                    }
+                    val (changeBg, changeBorder, changeTextColor, changeTitle) = when {
+                        record.changeAmount > 0.009 && record.changeProvider == ChangeProvider.STORE -> Quadruple(
+                            Color(0xFFFFF3E0),
+                            Color(0xFFE65100).copy(alpha = 0.35f),
+                            Color(0xFFBF360C),
+                            "🏪 Cambio de tienda al motorizado: ${RoutingAndFareCalculator.formatMoney(record.changeAmount, record.currencySymbol)}"
+                        )
+                        record.changeAmount > 0.009 && record.changeProvider == ChangeProvider.DRIVER -> Quadruple(
+                            ColorShopTertiaryFixed,
+                            ColorShopTertiaryBlue.copy(alpha = 0.35f),
+                            ColorShopTertiaryBlue,
+                            "🛵 Cambio del motorizado: ${RoutingAndFareCalculator.formatMoney(record.changeAmount, record.currencySymbol)}"
+                        )
+                        record.changeAmount > 0.009 -> Quadruple(
+                            ColorShopSurfaceLow,
+                            ColorShopPrimary.copy(alpha = 0.25f),
+                            ColorShopPrimary,
+                            "💵 Cambio entregado: ${RoutingAndFareCalculator.formatMoney(record.changeAmount, record.currencySymbol)}"
+                        )
+                        else -> Quadruple(
+                            Color(0xFFE8F5E9),
+                            Color(0xFF2E7D32).copy(alpha = 0.25f),
+                            Color(0xFF1B5E20),
+                            "✅ Pago exacto (sin cambio)"
+                        )
+                    }
+                    Surface(
+                        color = changeBg,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, changeBorder, RoundedCornerShape(10.dp))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "💵 Pagó con: $paidFull",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ColorShopDeepPlum
+                            )
+                            Text(
+                                text = changeTitle,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = changeTextColor
+                            )
+                        }
+                    }
+                }
+
                 // Estado de Liquidación con el Motorizado (Efectivo auto-descontado vs Mixto vs Transferencia/POS pendiente o pagado)
                 if (record.paymentMethod == PaymentMethodType.CASH) {
                     Surface(
@@ -2092,8 +2164,13 @@ private fun TimelineHistoryItem(
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFF1B5E20)
                                 )
+                                val cashNote = if (record.effectiveStoreChangeAdvance > 0.009) {
+                                    "Cobró ${RoutingAndFareCalculator.formatMoney(record.totalAmount, record.currencySymbol)}, retuvo envío (${RoutingAndFareCalculator.formatMoney(record.deliveryFee, record.currencySymbol)}) y deposita ${RoutingAndFareCalculator.formatMoney(record.storeCashOwedByDriver, record.currencySymbol)} a tienda (incl. ${RoutingAndFareCalculator.formatMoney(record.effectiveStoreChangeAdvance, record.currencySymbol)} cambio tienda)."
+                                } else {
+                                    "El motorizado cobró ${record.currencySymbol}${record.totalAmount.toInt()} en mano y retuvo su tarifa de ${record.currencySymbol}${record.deliveryFee.toInt()} (Liquidado)."
+                                }
                                 Text(
-                                    text = "El motorizado cobró ${record.currencySymbol}${record.totalAmount.toInt()} en mano y retuvo su tarifa de ${record.currencySymbol}${record.deliveryFee.toInt()} (Liquidado).",
+                                    text = cashNote,
                                     fontSize = 10.sp,
                                     color = Color(0xFF2E7D32)
                                 )
@@ -2134,10 +2211,13 @@ private fun TimelineHistoryItem(
                                         fontWeight = FontWeight.Bold,
                                         color = Color(0xFF1B5E20)
                                     )
+                                    val advSuffix = if (record.effectiveStoreChangeAdvance > 0.009) {
+                                        " (incl. ${RoutingAndFareCalculator.formatMoney(record.effectiveStoreChangeAdvance, record.currencySymbol)} cambio tienda)"
+                                    } else ""
                                     val subText = if (record.storeCashOwedByDriver > 0.009) {
-                                        "Cobró ${record.currencySymbol}${record.effectiveCashToCollect.toInt()} en efectivo, retuvo su envío (${record.currencySymbol}${record.deliveryFee.toInt()}) y debe depositar ${record.currencySymbol}${record.storeCashOwedByDriver.toInt()} a tienda."
+                                        "Cobró ${RoutingAndFareCalculator.formatMoney(record.effectiveCashToCollect, record.currencySymbol)} en efectivo, retuvo su envío (${RoutingAndFareCalculator.formatMoney(record.deliveryFee, record.currencySymbol)}) y debe depositar ${RoutingAndFareCalculator.formatMoney(record.storeCashOwedByDriver, record.currencySymbol)} a tienda$advSuffix."
                                     } else {
-                                        "Cobró ${record.currencySymbol}${record.effectiveCashToCollect.toInt()} en efectivo cubriendo exacto su envío (${record.currencySymbol}${record.deliveryFee.toInt()}). Deposita ${record.currencySymbol}0 a tienda."
+                                        "Cobró ${RoutingAndFareCalculator.formatMoney(record.effectiveCashToCollect, record.currencySymbol)} en efectivo cubriendo exacto su envío (${RoutingAndFareCalculator.formatMoney(record.deliveryFee, record.currencySymbol)}). Deposita ${record.currencySymbol}0 a tienda$advSuffix."
                                     }
                                     Text(
                                         text = subText,
@@ -2665,7 +2745,12 @@ private fun buildDailyReportText(
     sb.appendLine("Kilometraje Total: ${String.format(Locale.US, "%.1f km", records.sumOf { it.distanceKm })}")
     sb.appendLine("────────────────────")
     records.forEachIndexed { idx, r ->
-        sb.appendLine("${idx + 1}. [${r.timestamp}] ${r.customerNote} (${r.courierName}) -> $currencySymbol ${r.totalAmount.toInt()} (${String.format(Locale.US, "%.1f km", r.distanceKm)})")
+        val changeSuffix = if (r.effectiveStoreChangeAdvance > 0.009) {
+            " | Cambio tienda: ${RoutingAndFareCalculator.formatMoney(r.effectiveStoreChangeAdvance, r.currencySymbol)}"
+        } else ""
+        sb.appendLine("${idx + 1}. [${r.timestamp}] ${r.customerNote} (${r.courierName}) -> $currencySymbol ${r.totalAmount.toInt()} (${String.format(Locale.US, "%.1f km", r.distanceKm)})$changeSuffix")
     }
     return sb.toString()
 }
+
+private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

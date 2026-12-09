@@ -161,6 +161,7 @@ fun SettingsScreen(
     var isStoreDataExpanded by remember { mutableStateOf(false) }
 
     var currencySymbol by remember(currentConfig) { mutableStateOf(currentConfig.currencySymbol) }
+    var usdExchangeRateText by remember(currentConfig) { mutableStateOf(String.format(Locale.US, "%.2f", currentConfig.usdExchangeRate)) }
     var minimumFareText by remember(currentConfig) { mutableStateOf(currentConfig.minimumFare.toString()) }
     var includedKmText by remember(currentConfig) { mutableStateOf(currentConfig.includedKmInMinimum.toString()) }
     var costPerExtraKmText by remember(currentConfig) { mutableStateOf(currentConfig.costPerExtraKm.toString()) }
@@ -219,6 +220,7 @@ fun SettingsScreen(
         storeLng = storeLngText.toDoubleOrNull() ?: currentConfig.storeLng,
         storePlusCode = storePlusCode.trim().ifBlank { currentConfig.storePlusCode },
         currencySymbol = currencySymbol,
+        usdExchangeRate = usdExchangeRateText.replace(",", ".").toDoubleOrNull()?.takeIf { it > 0.0 } ?: currentConfig.usdExchangeRate,
         minimumFare = minimumFareText.toDoubleOrNull() ?: currentConfig.minimumFare,
         includedKmInMinimum = includedKmText.toDoubleOrNull() ?: currentConfig.includedKmInMinimum,
         costPerExtraKm = costPerExtraKmText.toDoubleOrNull() ?: currentConfig.costPerExtraKm,
@@ -273,6 +275,7 @@ fun SettingsScreen(
                 "mercaderia" to "$currencySymbol 350.00",
                 "tarifa_envio" to "• Tarifa mínima envío (incluye 3.0 km): $currencySymbol 100.00\n• Tarifa de distancia (1.20 km × $currencySymbol 20.00/km): +$currencySymbol 24.00",
                 "total" to "GRAN TOTAL A PAGAR: $currencySymbol 474.00",
+                "cambio_cliente" to "Paga con $ 20 (equiv. C$ 732 al T/C ${usdExchangeRateText.ifBlank { "36.60" }}) • Cambio a recibir: C$ 258",
                 "metodo_pago" to "Efectivo al recibir",
                 "banco" to "BAC Credomatic",
                 "repartidor" to "Walter Martínez",
@@ -295,6 +298,7 @@ fun SettingsScreen(
                 "total" to "$currencySymbol 474.00 (Efectivo al cliente)",
                 "metodo_pago" to "Efectivo",
                 "banco" to "BAC Credomatic",
+                "cambio_cliente" to "Cliente paga con $ 20 (equiv. C$ 732 al T/C ${usdExchangeRateText.ifBlank { "36.60" }}) → Entregar cambio: *C$ 258* (🏪 Tienda entrega C$ 258 de cambio al motorizado)",
                 "liquidacion_motorizado" to "Cobro Efectivo al cliente: $currencySymbol 474.00. Te descuentas tu envío ($currencySymbol 124.00). Depositar/liquidar a tienda por mercadería: $currencySymbol 350.00.",
                 "repartidor" to "Walter Martínez",
                 "placa_repartidor" to "M-142857",
@@ -899,6 +903,64 @@ fun SettingsScreen(
                                     unfocusedContainerColor = ColorShopSurfaceLow.copy(alpha = 0.35f)
                                 ),
                                 modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = ColorShopSurfaceLow.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "TIPO DE CAMBIO DÓLAR (1 USD → C$)",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = ColorShopMutedPlum
+                                )
+                                Surface(
+                                    color = ColorShopPinkPill,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier.clickable { usdExchangeRateText = "36.60" }
+                                ) {
+                                    Text(
+                                        text = "Usar 36.60",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ColorShopPrimary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = usdExchangeRateText,
+                                onValueChange = { usdExchangeRateText = it },
+                                prefix = { Text("C$ ", fontWeight = FontWeight.Bold, color = ColorShopMutedPlum) },
+                                suffix = { Text("/ ${'$'}1", fontWeight = FontWeight.Bold, color = ColorShopMutedPlum) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = ColorShopPrimary,
+                                    unfocusedBorderColor = ColorShopSurfaceHigh,
+                                    focusedContainerColor = Color.White,
+                                    unfocusedContainerColor = Color.White
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = "💵 Tasa actual usada cuando el cliente paga en dólares ($) para calcular su cambio en córdobas (por defecto C$ 36.60).",
+                                fontSize = 11.sp,
+                                color = ColorShopMutedPlum
                             )
                         }
                     }
@@ -2218,6 +2280,7 @@ fun SettingsScreen(
                                 "{mercaderia}",
                                 "{tarifa_envio}",
                                 "{total}",
+                                "{cambio_cliente}",
                                 "{metodo_pago}",
                                 "{banco}",
                                 "{repartidor}",
@@ -2240,6 +2303,7 @@ fun SettingsScreen(
                                 "{total}",
                                 "{metodo_pago}",
                                 "{banco}",
+                                "{cambio_cliente}",
                                 "{liquidacion_motorizado}",
                                 "{repartidor}",
                                 "{placa_repartidor}",
