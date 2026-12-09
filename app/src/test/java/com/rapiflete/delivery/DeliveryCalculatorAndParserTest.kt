@@ -6,6 +6,7 @@ import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.DistanceCalculationMode
 import com.rapiflete.delivery.model.FrozenDestination
 import com.rapiflete.delivery.model.GeoCoordinate
+import com.rapiflete.delivery.model.OrderStatus
 import com.rapiflete.delivery.model.PaymentMethodType
 import com.rapiflete.delivery.model.RoundingMode
 import com.rapiflete.delivery.model.RouteResult
@@ -14,6 +15,7 @@ import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.SurchargeType
 import com.rapiflete.delivery.model.TransferBankType
 import com.rapiflete.delivery.model.calculateCashChange
+import com.rapiflete.delivery.model.calculateCourierCashCurrencySummary
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
 import com.rapiflete.delivery.model.defaultCatalogProducts
 import com.rapiflete.delivery.util.LocationParserAndFreezer
@@ -1312,5 +1314,242 @@ class DeliveryCalculatorAndParserTest {
             listOf(30.0, 40.0, 50.0, 100.0),
             RoutingAndFareCalculator.suggestQuickCashTenderAmounts(880.0, CashPaymentCurrency.USD, "C$", 36.60)
         )
+    }
+
+    @Test
+    fun `calculateCashChange handles mixed NIO and USD cash payments accurately`() {
+        // 1. Exact split: $20 (732) + C$ 128 = C$ 860
+        val exactSplit = calculateCashChange(
+            cashToCollectInBase = 860.0,
+            paidAmount = 0.0,
+            paidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60,
+            requestedChangeProvider = ChangeProvider.STORE,
+            paidNioAmount = 128.0,
+            paidUsdAmount = 20.0
+        )
+        assertTrue(exactSplit.isMixedCurrencyPayment)
+        assertTrue(exactSplit.isExactPayment)
+        assertEquals(860.0, exactSplit.equivalentPaidInBase, 0.001)
+        assertEquals(0.0, exactSplit.changeDueInBase, 0.001)
+        assertEquals(ChangeProvider.NONE, exactSplit.effectiveChangeProvider)
+
+        // 2. Split with STORE change: $20 (732) + C$ 200 = C$ 932 -> change C$ 72 (STORE)
+        val storeChangeSplit = calculateCashChange(
+            cashToCollectInBase = 860.0,
+            paidAmount = 0.0,
+            paidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60,
+            requestedChangeProvider = ChangeProvider.STORE,
+            paidNioAmount = 200.0,
+            paidUsdAmount = 20.0
+        )
+        assertTrue(storeChangeSplit.hasChangeDue)
+        assertEquals(932.0, storeChangeSplit.equivalentPaidInBase, 0.001)
+        assertEquals(72.0, storeChangeSplit.changeDueInBase, 0.001)
+        assertEquals(72.0, storeChangeSplit.storeChangeAdvanceInBase, 0.001)
+
+        // 3. Split with DRIVER change -> storeChangeAdvance = 0
+        val driverChangeSplit = calculateCashChange(
+            cashToCollectInBase = 860.0,
+            paidAmount = 0.0,
+            paidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60,
+            requestedChangeProvider = ChangeProvider.DRIVER,
+            paidNioAmount = 200.0,
+            paidUsdAmount = 20.0
+        )
+        assertEquals(72.0, driverChangeSplit.changeDueInBase, 0.001)
+        assertEquals(0.0, driverChangeSplit.storeChangeAdvanceInBase, 0.001)
+
+        // 4. Insufficient split: $10 (366) + C$ 100 = C$ 466 < C$ 860 -> shortfall C$ 394
+        val insufficientSplit = calculateCashChange(
+            cashToCollectInBase = 860.0,
+            paidAmount = 0.0,
+            paidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60,
+            requestedChangeProvider = ChangeProvider.STORE,
+            paidNioAmount = 100.0,
+            paidUsdAmount = 10.0
+        )
+        assertTrue(insufficientSplit.isInsufficient)
+        assertEquals(394.0, insufficientSplit.shortfallInBase, 0.001)
+    }
+
+    @Test
+    fun `calculateCourierCashCurrencySummary separates NIO and USD held by couriers accurately`() {
+        val recNioOnly = SavedQuoteRecord(
+            id = "r-nio",
+            timestamp = "09:00 AM",
+            customerNote = "Cliente NIO",
+            courierName = "Walter",
+            paymentMethod = PaymentMethodType.CASH,
+            productAmount = 400.0,
+            deliveryFee = 60.0,
+            totalAmount = 460.0,
+            cashPaidAmount = 500.0,
+            cashPaidCurrency = CashPaymentCurrency.NIO,
+            exchangeRateUsed = 36.60,
+            changeProvider = ChangeProvider.STORE,
+            changeAmount = 40.0,
+            storeChangeAdvance = 40.0
+        )
+        // Walter receives C$ 500 (includes store C$ 40 change given back to customer -> net NIO held = 500; store owed = 400 + 40 = 440)
+
+        val recUsdDriverChange = SavedQuoteRecord(
+            id = "r-usd-drv",
+            timestamp = "10:00 AM",
+            customerNote = "Cliente USD",
+            courierName = "Walter",
+            paymentMethod = PaymentMethodType.CASH,
+            productAmount = 500.0,
+            deliveryFee = 100.0,
+            totalAmount = 600.0,
+            cashPaidAmount = 20.0,
+            cashPaidCurrency = CashPaymentCurrency.USD,
+            exchangeRateUsed = 36.60,
+            changeProvider = ChangeProvider.DRIVER,
+            changeAmount = 132.0,
+            storeChangeAdvance = 0.0
+        )
+        // Walter receives $20 and gives C$ 132 change from his own NIO pocket -> net NIO -132, net USD +20, store owed 500
+
+        val recMixedSplitStore = SavedQuoteRecord(
+            id = "r-split",
+            timestamp = "11:00 AM",
+            customerNote = "Cliente Mixto C$+$",
+            courierName = "Walter",
+            paymentMethod = PaymentMethodType.MIXED,
+            productAmount = 700.0,
+            deliveryFee = 100.0,
+            totalAmount = 800.0,
+            partialTransferAmount = 200.0,
+            partialCashAmount = 600.0,
+            cashPaidAmount = 932.0,
+            cashPaidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            exchangeRateUsed = 36.60,
+            changeProvider = ChangeProvider.STORE,
+            changeAmount = 332.0,
+            storeChangeAdvance = 332.0,
+            cashPaidNioAmount = 200.0,
+            cashPaidUsdAmount = 20.0
+        )
+        // Walter receives $20 + C$ 200 (store gave 332 change -> net NIO +200, net USD +20; store owed = (600 + 332) - 100 = 832)
+
+        val recTransfer = SavedQuoteRecord(
+            id = "r-tr",
+            timestamp = "12:00 PM",
+            customerNote = "Transferencia",
+            courierName = "Walter",
+            paymentMethod = PaymentMethodType.TRANSFER,
+            productAmount = 320.0,
+            deliveryFee = 50.0,
+            totalAmount = 370.0
+        )
+
+        val recCancelled = recNioOnly.copy(
+            id = "r-cancel",
+            orderStatus = OrderStatus.CANCELADO
+        )
+
+        val summary = calculateCourierCashCurrencySummary(
+            listOf(recNioOnly, recUsdDriverChange, recMixedSplitStore, recTransfer, recCancelled),
+            fallbackExchangeRate = 36.60
+        )
+
+        assertEquals(3, summary.activeCashOrderCount)
+        // NIO: 500 - 132 + 200 = 568
+        assertEquals(568.0, summary.totalNioInHand, 0.001)
+        // USD: 0 + 20 + 20 = 40
+        assertEquals(40.0, summary.totalUsdInHand, 0.001)
+        // USD equiv in NIO: 40 * 36.60 = 1464
+        assertEquals(1464.0, summary.totalUsdEquivalentInNio, 0.001)
+        // Store change advance: 40 + 0 + 332 = 372
+        assertEquals(372.0, summary.totalStoreChangeAdvance, 0.001)
+        // Driver retained: 60 + 100 + 100 = 260
+        assertEquals(260.0, summary.totalDriverCashRetained, 0.001)
+        // Store owed: 440 + 500 + 832 = 1772
+        assertEquals(1772.0, summary.totalStoreCashOwedByDriver, 0.001)
+    }
+
+    @Test
+    fun `messages and settlement notes format mixed NIO and USD cash payments clearly`() {
+        val config = StoreAndPricingConfig(usdExchangeRate = 36.60)
+        val dest = FrozenDestination(
+            coordinate = GeoCoordinate(12.145678, -86.265432),
+            label = "Managua Centro",
+            sourceRawText = "Managua Centro",
+            capturedAtTime = "10:00"
+        )
+        val route = RouteResult(
+            straightLineKm = 3.0,
+            adjustedStraightLineKm = 3.9,
+            osrmDrivingKm = 3.5,
+            osrmDurationMinutes = 10.0,
+            routeGeometry = listOf(config.storeCoordinate, dest.coordinate),
+            usedMode = DistanceCalculationMode.OSRM_DRIVING,
+            effectiveDistanceKm = 3.5
+        )
+        val quote = RoutingAndFareCalculator.calculateQuoteBreakdown(
+            route = route,
+            modeOverride = DistanceCalculationMode.OSRM_DRIVING,
+            config = config,
+            applyOffHours = false,
+            applyHoliday = false,
+            applyRainOrDemand = false
+        ).copy(customTotalOverride = 60.0) // 800 prod + 60 fee = 860
+
+        val driverMsg = RoutingAndFareCalculator.buildDriverWhatsAppDispatch(
+            config = config,
+            destination = dest,
+            quote = quote,
+            customerNote = "Cliente Mixto C$+$",
+            productAmount = 800.0,
+            paymentMethod = PaymentMethodType.CASH,
+            cashPaidAmount = 0.0,
+            cashPaidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            changeProvider = ChangeProvider.STORE,
+            cashPaidNioAmount = 200.0,
+            cashPaidUsdAmount = 20.0
+        )
+        assertTrue(driverMsg.contains("$ 20 (equiv. C$ 732) + C$ 200 = C$ 932 al T/C 36.60"))
+        assertTrue(driverMsg.contains("Entregar cambio: *C$ 72*"))
+        assertTrue(driverMsg.contains("Depositar/liquidar a tienda: *C$ 872*"))
+
+        val customerMsg = RoutingAndFareCalculator.buildCustomerWhatsAppSummary(
+            config = config,
+            destination = dest,
+            quote = quote,
+            customerNote = "Cliente Mixto C$+$",
+            productAmount = 800.0,
+            paymentMethod = PaymentMethodType.CASH,
+            cashPaidAmount = 0.0,
+            cashPaidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            changeProvider = ChangeProvider.STORE,
+            cashPaidNioAmount = 200.0,
+            cashPaidUsdAmount = 20.0
+        )
+        assertTrue(customerMsg.contains("$ 20 (equiv. C$ 732) + C$ 200 = C$ 932 al T/C 36.60"))
+        assertTrue(customerMsg.contains("Cambio a recibir: C$ 72"))
+
+        val settlementNote = RoutingAndFareCalculator.buildDriverSettlementNote(
+            paymentMethod = PaymentMethodType.CASH,
+            transferBank = TransferBankType.BAC,
+            productAmount = 800.0,
+            deliveryFee = 60.0,
+            currencySymbol = "C$",
+            cashPaidAmount = 0.0,
+            cashPaidCurrency = CashPaymentCurrency.MIXED_NIO_USD,
+            usdExchangeRate = 36.60,
+            changeProvider = ChangeProvider.STORE,
+            cashPaidNioAmount = 200.0,
+            cashPaidUsdAmount = 20.0
+        )
+        assertTrue(settlementNote.contains("$ 20 (equiv. C$ 732) + C$ 200 = C$ 932 al T/C 36.60"))
+        assertTrue(settlementNote.contains("depositas a tienda C$ 872"))
     }
 }

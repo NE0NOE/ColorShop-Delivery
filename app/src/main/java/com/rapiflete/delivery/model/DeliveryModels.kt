@@ -79,7 +79,8 @@ enum class PaymentMethodType(val label: String, val badgeLabel: String) {
 
 enum class CashPaymentCurrency(val symbol: String, val code: String, val displayName: String) {
     NIO("C$", "NIO", "Córdobas (C$)"),
-    USD("$", "USD", "Dólares ($)")
+    USD("$", "USD", "Dólares ($)"),
+    MIXED_NIO_USD("C$+$", "MIXED", "Mixto (C$ + $)")
 }
 
 enum class ChangeProvider(val label: String, val shortLabel: String) {
@@ -100,10 +101,21 @@ data class CashChangeDetails(
     val changeDueInBase: Double,
     val shortfallInBase: Double,
     val effectiveChangeProvider: ChangeProvider,
-    val storeChangeAdvanceInBase: Double
+    val storeChangeAdvanceInBase: Double,
+    val paidNioAmount: Double = 0.0,
+    val paidUsdAmount: Double = 0.0
 ) {
-    val hasCashPaymentSpecified: Boolean get() = paidAmount > 0.009
-    val isForeignCurrencyPayment: Boolean get() = paidCurrency != baseCurrency
+    val hasCashPaymentSpecified: Boolean
+        get() = paidAmount > 0.009 || paidNioAmount > 0.009 || paidUsdAmount > 0.009
+    val isMixedCurrencyPayment: Boolean
+        get() = paidCurrency == CashPaymentCurrency.MIXED_NIO_USD && paidNioAmount > 0.009 && paidUsdAmount > 0.009
+    val isForeignCurrencyPayment: Boolean
+        get() = when (paidCurrency) {
+            CashPaymentCurrency.MIXED_NIO_USD ->
+                (baseCurrency == CashPaymentCurrency.NIO && paidUsdAmount > 0.009) ||
+                    (baseCurrency == CashPaymentCurrency.USD && paidNioAmount > 0.009)
+            else -> paidCurrency != baseCurrency
+        }
     val isInsufficient: Boolean get() = hasCashPaymentSpecified && shortfallInBase > 0.009
     val hasChangeDue: Boolean get() = hasCashPaymentSpecified && changeDueInBase > 0.009
     val isExactPayment: Boolean get() = hasCashPaymentSpecified && !isInsufficient && !hasChangeDue
@@ -115,14 +127,47 @@ fun calculateCashChange(
     paidCurrency: CashPaymentCurrency,
     baseCurrencySymbol: String = "C$",
     exchangeRate: Double = 36.60,
-    requestedChangeProvider: ChangeProvider = ChangeProvider.STORE
+    requestedChangeProvider: ChangeProvider = ChangeProvider.STORE,
+    paidNioAmount: Double = 0.0,
+    paidUsdAmount: Double = 0.0
 ): CashChangeDetails {
     val baseCurrency = if (baseCurrencySymbol.trim() == "$") CashPaymentCurrency.USD else CashPaymentCurrency.NIO
     val safeRate = if (exchangeRate > 0.0) exchangeRate else 36.60
     val safeCollect = roundToCents(cashToCollectInBase.coerceAtLeast(0.0))
-    val safePaid = roundToCents(paidAmount.coerceAtLeast(0.0))
 
-    if (safePaid <= 0.009) {
+    val effectiveNio: Double
+    val effectiveUsd: Double
+    val effectivePaidScalar: Double
+    val equivBase: Double
+
+    when (paidCurrency) {
+        CashPaymentCurrency.MIXED_NIO_USD -> {
+            effectiveNio = roundToCents(paidNioAmount.coerceAtLeast(0.0))
+            effectiveUsd = roundToCents(paidUsdAmount.coerceAtLeast(0.0))
+            equivBase = roundToCents(
+                if (baseCurrency == CashPaymentCurrency.NIO) {
+                    effectiveNio + effectiveUsd * safeRate
+                } else {
+                    effectiveUsd + effectiveNio / safeRate
+                }
+            )
+            effectivePaidScalar = equivBase
+        }
+        CashPaymentCurrency.NIO -> {
+            effectiveNio = roundToCents((if (paidAmount > 0.009) paidAmount else paidNioAmount).coerceAtLeast(0.0))
+            effectiveUsd = 0.0
+            effectivePaidScalar = effectiveNio
+            equivBase = if (baseCurrency == CashPaymentCurrency.NIO) effectiveNio else roundToCents(effectiveNio / safeRate)
+        }
+        CashPaymentCurrency.USD -> {
+            effectiveNio = 0.0
+            effectiveUsd = roundToCents((if (paidAmount > 0.009) paidAmount else paidUsdAmount).coerceAtLeast(0.0))
+            effectivePaidScalar = effectiveUsd
+            equivBase = if (baseCurrency == CashPaymentCurrency.USD) effectiveUsd else roundToCents(effectiveUsd * safeRate)
+        }
+    }
+
+    if (effectivePaidScalar <= 0.009) {
         return CashChangeDetails(
             cashToCollectInBase = safeCollect,
             paidAmount = 0.0,
@@ -133,17 +178,12 @@ fun calculateCashChange(
             changeDueInBase = 0.0,
             shortfallInBase = 0.0,
             effectiveChangeProvider = ChangeProvider.NONE,
-            storeChangeAdvanceInBase = 0.0
+            storeChangeAdvanceInBase = 0.0,
+            paidNioAmount = 0.0,
+            paidUsdAmount = 0.0
         )
     }
 
-    val equivBase = roundToCents(
-        when {
-            paidCurrency == baseCurrency -> safePaid
-            baseCurrency == CashPaymentCurrency.NIO && paidCurrency == CashPaymentCurrency.USD -> safePaid * safeRate
-            else -> safePaid / safeRate
-        }
-    )
     val diff = roundToCents(equivBase - safeCollect)
     val changeDue = if (diff > 0.009) diff else 0.0
     val shortfall = if (diff < -0.009) -diff else 0.0
@@ -156,7 +196,7 @@ fun calculateCashChange(
 
     return CashChangeDetails(
         cashToCollectInBase = safeCollect,
-        paidAmount = safePaid,
+        paidAmount = effectivePaidScalar,
         paidCurrency = paidCurrency,
         baseCurrency = baseCurrency,
         exchangeRate = safeRate,
@@ -164,7 +204,9 @@ fun calculateCashChange(
         changeDueInBase = changeDue,
         shortfallInBase = shortfall,
         effectiveChangeProvider = effectiveProvider,
-        storeChangeAdvanceInBase = storeAdvance
+        storeChangeAdvanceInBase = storeAdvance,
+        paidNioAmount = effectiveNio,
+        paidUsdAmount = effectiveUsd
     )
 }
 
@@ -444,10 +486,58 @@ data class SavedQuoteRecord(
     val exchangeRateUsed: Double = 36.60,
     val changeProvider: ChangeProvider = ChangeProvider.NONE,
     val changeAmount: Double = 0.0,
-    val storeChangeAdvance: Double = 0.0
+    val storeChangeAdvance: Double = 0.0,
+    val cashPaidNioAmount: Double = 0.0,
+    val cashPaidUsdAmount: Double = 0.0
 ) {
     val effectiveStoreChangeAdvance: Double
         get() = if (changeProvider == ChangeProvider.STORE && storeChangeAdvance > 0.009) storeChangeAdvance else 0.0
+
+    val effectiveCashPaidNio: Double
+        get() {
+            if (paymentMethod != PaymentMethodType.CASH && paymentMethod != PaymentMethodType.MIXED) return 0.0
+            return when (cashPaidCurrency) {
+                CashPaymentCurrency.MIXED_NIO_USD -> roundToCents(cashPaidNioAmount.coerceAtLeast(0.0))
+                CashPaymentCurrency.NIO -> when {
+                    cashPaidNioAmount > 0.009 -> roundToCents(cashPaidNioAmount)
+                    cashPaidAmount > 0.009 -> roundToCents(cashPaidAmount)
+                    currencySymbol.trim() != "$" -> roundToCents(effectiveCashToCollect)
+                    else -> 0.0
+                }
+                CashPaymentCurrency.USD -> 0.0
+            }
+        }
+
+    val effectiveCashPaidUsd: Double
+        get() {
+            if (paymentMethod != PaymentMethodType.CASH && paymentMethod != PaymentMethodType.MIXED) return 0.0
+            return when (cashPaidCurrency) {
+                CashPaymentCurrency.MIXED_NIO_USD -> roundToCents(cashPaidUsdAmount.coerceAtLeast(0.0))
+                CashPaymentCurrency.USD -> when {
+                    cashPaidUsdAmount > 0.009 -> roundToCents(cashPaidUsdAmount)
+                    cashPaidAmount > 0.009 -> roundToCents(cashPaidAmount)
+                    else -> 0.0
+                }
+                CashPaymentCurrency.NIO -> if (cashPaidAmount <= 0.009 && cashPaidNioAmount <= 0.009 && currencySymbol.trim() == "$") {
+                    roundToCents(effectiveCashToCollect)
+                } else 0.0
+            }
+        }
+
+    val driverSelfChangeInNio: Double
+        get() = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) &&
+            changeProvider == ChangeProvider.DRIVER &&
+            changeAmount > 0.009 &&
+            currencySymbol.trim() != "$"
+        ) {
+            roundToCents(changeAmount)
+        } else 0.0
+
+    val driverNetNioHeld: Double
+        get() = roundToCents(effectiveCashPaidNio - driverSelfChangeInNio)
+
+    val driverNetUsdHeld: Double
+        get() = roundToCents(effectiveCashPaidUsd)
 
     val effectiveTransferAmount: Double
         get() = when (paymentMethod) {
@@ -490,4 +580,46 @@ data class SavedQuoteRecord(
             PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
             PaymentMethodType.MIXED -> roundToCents(((effectiveCashToCollect + effectiveStoreChangeAdvance) - driverCashRetained).coerceAtLeast(0.0))
         }
+}
+
+data class CourierCashCurrencySummary(
+    val activeCashOrderCount: Int,
+    val totalNioInHand: Double,
+    val totalUsdInHand: Double,
+    val totalUsdEquivalentInNio: Double,
+    val totalStoreChangeAdvance: Double,
+    val totalDriverCashRetained: Double,
+    val totalStoreCashOwedByDriver: Double
+)
+
+fun calculateCourierCashCurrencySummary(
+    records: List<SavedQuoteRecord>,
+    fallbackExchangeRate: Double = 36.60
+): CourierCashCurrencySummary {
+    val safeFallbackRate = if (fallbackExchangeRate > 0.0) fallbackExchangeRate else 36.60
+    val cashRecords = records.filter {
+        it.orderStatus != OrderStatus.CANCELADO &&
+            (it.paymentMethod == PaymentMethodType.CASH || it.paymentMethod == PaymentMethodType.MIXED)
+    }
+    val totalNio = roundToCents(cashRecords.sumOf { it.driverNetNioHeld })
+    val totalUsd = roundToCents(cashRecords.sumOf { it.driverNetUsdHeld })
+    val totalUsdInNio = roundToCents(
+        cashRecords.sumOf { r ->
+            val rate = if (r.exchangeRateUsed > 0.0) r.exchangeRateUsed else safeFallbackRate
+            r.driverNetUsdHeld * rate
+        }
+    )
+    val totalAdvance = roundToCents(cashRecords.sumOf { it.effectiveStoreChangeAdvance })
+    val totalRetained = roundToCents(cashRecords.sumOf { it.driverCashRetained })
+    val totalStoreOwed = roundToCents(cashRecords.sumOf { it.storeCashOwedByDriver })
+
+    return CourierCashCurrencySummary(
+        activeCashOrderCount = cashRecords.size,
+        totalNioInHand = totalNio,
+        totalUsdInHand = totalUsd,
+        totalUsdEquivalentInNio = totalUsdInNio,
+        totalStoreChangeAdvance = totalAdvance,
+        totalDriverCashRetained = totalRetained,
+        totalStoreCashOwedByDriver = totalStoreOwed
+    )
 }

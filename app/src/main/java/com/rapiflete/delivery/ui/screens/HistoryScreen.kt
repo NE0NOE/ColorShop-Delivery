@@ -95,6 +95,7 @@ import com.rapiflete.delivery.model.OrderStatus
 import com.rapiflete.delivery.model.PaymentMethodType
 import com.rapiflete.delivery.model.SavedQuoteRecord
 import com.rapiflete.delivery.model.StoreAndPricingConfig
+import com.rapiflete.delivery.model.calculateCourierCashCurrencySummary
 import com.rapiflete.delivery.ui.components.ColorShopTopBar
 import com.rapiflete.delivery.ui.theme.ColorShopDeepPlum
 import com.rapiflete.delivery.ui.theme.ColorShopMutedPlum
@@ -335,6 +336,9 @@ fun HistoryScreen(
     val dailyTotalRevenue = dailyBaseRecords.sumOf { it.totalAmount }
     val dailyInRouteCount = dailyBaseRecords.count { it.orderStatus == OrderStatus.EN_RUTA }
     val dailyDeliveredCount = dailyBaseRecords.count { it.orderStatus == OrderStatus.ENTREGADO }
+    val dailyCashSummary = remember(dailyBaseRecords, config.usdExchangeRate) {
+        calculateCourierCashCurrencySummary(dailyBaseRecords, config.usdExchangeRate)
+    }
 
     val totalAmount = filteredRecords.sumOf { it.totalAmount }
     val totalKm = filteredRecords.sumOf { it.distanceKm }
@@ -433,7 +437,8 @@ fun HistoryScreen(
                                 records = filteredRecords,
                                 currencySymbol = currencySymbol,
                                 courierFilter = selectedCourierName,
-                                dateLabel = selectedDateLabel
+                                dateLabel = selectedDateLabel,
+                                fallbackExchangeRate = config.usdExchangeRate
                             )
                             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
@@ -1046,7 +1051,8 @@ fun HistoryScreen(
                                     val reportBitmap = ReceiptImageGenerator.generateDriverSettlementReportBitmap(
                                         courierName = selectedCourierName ?: "General",
                                         records = targetRecords,
-                                        currencySymbol = currencySymbol
+                                        currencySymbol = currencySymbol,
+                                        exchangeRate = config.usdExchangeRate
                                     )
                                     val uri = ReceiptImageGenerator.saveBitmapToShareCache(context, reportBitmap, "liquidacion_cuentas")
                                     ReceiptImageGenerator.shareReceiptImage(
@@ -1071,6 +1077,139 @@ fun HistoryScreen(
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+
+        // Recuadro de Efectivo en Mano por Moneda (Córdobas C$ y Dólares $)
+        if (dailyCashSummary.activeCashOrderCount > 0) {
+            Surface(
+                color = Color(0xFFF3F7FF),
+                shape = RoundedCornerShape(18.dp),
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .border(1.dp, ColorShopTertiaryBlue.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "💵 Efectivo en Mano por Moneda",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = ColorShopDeepPlum
+                            )
+                            Text(
+                                text = "${selectedCourierName ?: "Todos los motorizados"} • $selectedDateLabel (${dailyCashSummary.activeCashOrderCount} entregas)",
+                                fontSize = 10.5.sp,
+                                color = ColorShopMutedPlum
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            color = Color.White,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .border(1.dp, ColorShopSurfaceHigh, RoundedCornerShape(12.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "🇳🇮 Córdobas (C$)",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ColorShopMutedPlum
+                                )
+                                Text(
+                                    text = RoutingAndFareCalculator.formatMoney(dailyCashSummary.totalNioInHand, "C$"),
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = ColorShopDeepPlum
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = Color.White,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .border(1.dp, ColorShopTertiaryBlue.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "🇺🇸 Dólares (${'$'})",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ColorShopTertiaryBlue
+                                )
+                                Text(
+                                    text = RoutingAndFareCalculator.formatMoney(dailyCashSummary.totalUsdInHand, "$"),
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = ColorShopTertiaryBlue
+                                )
+                                if (dailyCashSummary.totalUsdInHand > 0.009) {
+                                    Text(
+                                        text = "≈ ${RoutingAndFareCalculator.formatMoney(dailyCashSummary.totalUsdEquivalentInNio, "C$")}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ColorShopMutedPlum
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (selectedCourierName == null) {
+                        val perCourier = dailyBaseRecords
+                            .filter { it.orderStatus != OrderStatus.CANCELADO && (it.paymentMethod == PaymentMethodType.CASH || it.paymentMethod == PaymentMethodType.MIXED) }
+                            .groupBy { it.courierName }
+                        if (perCourier.size > 1) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                perCourier.forEach { (name, list) ->
+                                    val cSum = calculateCourierCashCurrencySummary(list, config.usdExchangeRate)
+                                    Text(
+                                        text = "• $name: ${RoutingAndFareCalculator.formatMoney(cSum.totalNioInHand, "C$")} | ${RoutingAndFareCalculator.formatMoney(cSum.totalUsdInHand, "$")}",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ColorShopDeepPlum
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val advanceInfo = if (dailyCashSummary.totalStoreChangeAdvance > 0.009) {
+                        " (incl. ${RoutingAndFareCalculator.formatMoney(dailyCashSummary.totalStoreChangeAdvance, currencySymbol)} cambio tienda)"
+                    } else ""
+                    Text(
+                        text = "🏪 Total a depositar a tienda: ${RoutingAndFareCalculator.formatMoney(dailyCashSummary.totalStoreCashOwedByDriver, currencySymbol)}$advanceInfo",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ColorShopPrimary
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+        }
 
         // Buscador Instantáneo en Tiempo Real
         Surface(
@@ -2074,21 +2213,33 @@ private fun TimelineHistoryItem(
                     }
                 }
 
-                // Detalle de pago en efectivo y cambio (Córdobas / Dólares y quién dio el cambio)
-                if (record.cashPaidAmount > 0.009) {
-                    val paidStr = RoutingAndFareCalculator.formatMoney(record.cashPaidAmount, record.cashPaidCurrency.symbol)
-                    val isForeign = record.cashPaidCurrency.symbol != record.currencySymbol
-                    val equivInBase = if (isForeign) {
-                        if (record.currencySymbol == "$" && record.cashPaidCurrency == CashPaymentCurrency.NIO) {
-                            record.cashPaidAmount / record.exchangeRateUsed.coerceAtLeast(0.01)
-                        } else {
-                            record.cashPaidAmount * record.exchangeRateUsed.coerceAtLeast(0.01)
+                // Detalle de pago en efectivo y cambio (Córdobas / Dólares / Mixto y quién dio el cambio)
+                if (record.cashPaidAmount > 0.009 || record.cashPaidNioAmount > 0.009 || record.cashPaidUsdAmount > 0.009) {
+                    val paidFull = when (record.cashPaidCurrency) {
+                        CashPaymentCurrency.MIXED_NIO_USD -> {
+                            val usdPart = if (record.cashPaidUsdAmount > 0.009) {
+                                val eq = record.cashPaidUsdAmount * record.exchangeRateUsed.coerceAtLeast(0.01)
+                                "${RoutingAndFareCalculator.formatMoney(record.cashPaidUsdAmount, "$")} (${RoutingAndFareCalculator.formatMoney(eq, "C$")} @ ${String.format(Locale.US, "%.2f", record.exchangeRateUsed)})"
+                            } else ""
+                            val nioPart = if (record.cashPaidNioAmount > 0.009) {
+                                RoutingAndFareCalculator.formatMoney(record.cashPaidNioAmount, "C$")
+                            } else ""
+                            listOf(usdPart, nioPart).filter { it.isNotBlank() }.joinToString(" + ")
                         }
-                    } else record.cashPaidAmount
-                    val paidFull = if (isForeign) {
-                        "$paidStr (${RoutingAndFareCalculator.formatMoney(equivInBase, record.currencySymbol)} @ ${String.format(Locale.US, "%.2f", record.exchangeRateUsed)})"
-                    } else {
-                        paidStr
+                        else -> {
+                            val paidStr = RoutingAndFareCalculator.formatMoney(record.cashPaidAmount, record.cashPaidCurrency.symbol)
+                            val isForeign = record.cashPaidCurrency.symbol != record.currencySymbol
+                            if (isForeign) {
+                                val equivInBase = if (record.currencySymbol == "$" && record.cashPaidCurrency == CashPaymentCurrency.NIO) {
+                                    record.cashPaidAmount / record.exchangeRateUsed.coerceAtLeast(0.01)
+                                } else {
+                                    record.cashPaidAmount * record.exchangeRateUsed.coerceAtLeast(0.01)
+                                }
+                                "$paidStr (${RoutingAndFareCalculator.formatMoney(equivInBase, record.currencySymbol)} @ ${String.format(Locale.US, "%.2f", record.exchangeRateUsed)})"
+                            } else {
+                                paidStr
+                            }
+                        }
                     }
                     val (changeBg, changeBorder, changeTextColor, changeTitle) = when {
                         record.changeAmount > 0.009 && record.changeProvider == ChangeProvider.STORE -> Quadruple(
@@ -2734,8 +2885,10 @@ private fun buildDailyReportText(
     records: List<SavedQuoteRecord>,
     currencySymbol: String,
     courierFilter: String?,
-    dateLabel: String
+    dateLabel: String,
+    fallbackExchangeRate: Double = 36.60
 ): String {
+    val cashSummary = calculateCourierCashCurrencySummary(records, fallbackExchangeRate)
     val sb = StringBuilder()
     sb.appendLine("🦋 *REPORTE DE ENVÍOS - COLORSHOP DELIVERY*")
     sb.appendLine("Fecha: $dateLabel")
@@ -2743,12 +2896,24 @@ private fun buildDailyReportText(
     sb.appendLine("Total Envíos: ${records.size}")
     sb.appendLine("Monto Acumulado: $currencySymbol ${records.sumOf { it.totalAmount }.toInt()}")
     sb.appendLine("Kilometraje Total: ${String.format(Locale.US, "%.1f km", records.sumOf { it.distanceKm })}")
+    if (cashSummary.activeCashOrderCount > 0) {
+        sb.appendLine("Efectivo en mano: ${RoutingAndFareCalculator.formatMoney(cashSummary.totalNioInHand, "C$")} | ${RoutingAndFareCalculator.formatMoney(cashSummary.totalUsdInHand, "$")} (≈ ${RoutingAndFareCalculator.formatMoney(cashSummary.totalUsdEquivalentInNio, "C$")})")
+        sb.appendLine("Depósito a tienda: ${RoutingAndFareCalculator.formatMoney(cashSummary.totalStoreCashOwedByDriver, currencySymbol)}")
+    }
     sb.appendLine("────────────────────")
     records.forEachIndexed { idx, r ->
+        val splitParts = mutableListOf<String>()
+        if (r.effectiveCashPaidUsd > 0.009) {
+            splitParts.add(RoutingAndFareCalculator.formatMoney(r.effectiveCashPaidUsd, "$"))
+        }
+        if (r.cashPaidCurrency == CashPaymentCurrency.MIXED_NIO_USD && r.effectiveCashPaidNio > 0.009) {
+            splitParts.add(RoutingAndFareCalculator.formatMoney(r.effectiveCashPaidNio, "C$"))
+        }
+        val splitSuffix = if (splitParts.isNotEmpty()) " [Efectivo: ${splitParts.joinToString(" + ")}]" else ""
         val changeSuffix = if (r.effectiveStoreChangeAdvance > 0.009) {
             " | Cambio tienda: ${RoutingAndFareCalculator.formatMoney(r.effectiveStoreChangeAdvance, r.currencySymbol)}"
         } else ""
-        sb.appendLine("${idx + 1}. [${r.timestamp}] ${r.customerNote} (${r.courierName}) -> $currencySymbol ${r.totalAmount.toInt()} (${String.format(Locale.US, "%.1f km", r.distanceKm)})$changeSuffix")
+        sb.appendLine("${idx + 1}. [${r.timestamp}] ${r.customerNote} (${r.courierName}) -> $currencySymbol ${r.totalAmount.toInt()} (${String.format(Locale.US, "%.1f km", r.distanceKm)})$splitSuffix$changeSuffix")
     }
     return sb.toString()
 }

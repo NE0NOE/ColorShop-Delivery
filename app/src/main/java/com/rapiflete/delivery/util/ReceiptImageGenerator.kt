@@ -21,6 +21,7 @@ import com.rapiflete.delivery.model.SavedQuoteRecord
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.TransferBankType
 import com.rapiflete.delivery.model.calculateCashChange
+import com.rapiflete.delivery.model.calculateCourierCashCurrencySummary
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
 import java.io.File
 import java.io.FileOutputStream
@@ -90,7 +91,9 @@ object ReceiptImageGenerator {
         customTemplate: String = config.customerMessageTemplate,
         receiptNumber: String? = null,
         cashPaidAmount: Double = 0.0,
-        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO
+        cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
+        cashPaidNioAmount: Double = 0.0,
+        cashPaidUsdAmount: Double = 0.0
     ): Bitmap {
         val cur = config.currencySymbol
         val deliveryFee = quote.effectiveTotal
@@ -129,7 +132,9 @@ object ReceiptImageGenerator {
             template = customTemplate,
             cashPaidAmount = cashPaidAmount,
             cashPaidCurrency = cashPaidCurrency,
-            exchangeRate = config.usdExchangeRate
+            exchangeRate = config.usdExchangeRate,
+            cashPaidNioAmount = cashPaidNioAmount,
+            cashPaidUsdAmount = cashPaidUsdAmount
         )
     }
 
@@ -157,7 +162,9 @@ object ReceiptImageGenerator {
         dispatchNumber: String? = null,
         cashPaidAmount: Double = 0.0,
         cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
-        changeProvider: ChangeProvider = ChangeProvider.NONE
+        changeProvider: ChangeProvider = ChangeProvider.NONE,
+        cashPaidNioAmount: Double = 0.0,
+        cashPaidUsdAmount: Double = 0.0
     ): Bitmap {
         val cur = config.currencySymbol
         val deliveryFee = quote.effectiveTotal
@@ -176,14 +183,17 @@ object ReceiptImageGenerator {
             PaymentMethodType.MIXED -> baseMixed.cashToCollect
             else -> 0.0
         }
-        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+        val hasCashSpec = cashPaidAmount > 0.009 || cashPaidNioAmount > 0.009 || cashPaidUsdAmount > 0.009
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && hasCashSpec) {
             calculateCashChange(
                 cashToCollectInBase = cashToCollectForChange,
                 paidAmount = cashPaidAmount,
                 paidCurrency = cashPaidCurrency,
                 baseCurrencySymbol = cur,
                 exchangeRate = config.usdExchangeRate,
-                requestedChangeProvider = changeProvider
+                requestedChangeProvider = changeProvider,
+                paidNioAmount = cashPaidNioAmount,
+                paidUsdAmount = cashPaidUsdAmount
             )
         } else null
         val storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
@@ -225,7 +235,9 @@ object ReceiptImageGenerator {
             cashPaidAmount = cashPaidAmount,
             cashPaidCurrency = cashPaidCurrency,
             exchangeRate = config.usdExchangeRate,
-            changeProvider = changeProvider
+            changeProvider = changeProvider,
+            cashPaidNioAmount = cashPaidNioAmount,
+            cashPaidUsdAmount = cashPaidUsdAmount
         )
     }
 
@@ -266,7 +278,9 @@ object ReceiptImageGenerator {
             template = config.customerMessageTemplate,
             cashPaidAmount = record.cashPaidAmount,
             cashPaidCurrency = record.cashPaidCurrency,
-            exchangeRate = record.exchangeRateUsed
+            exchangeRate = record.exchangeRateUsed,
+            cashPaidNioAmount = record.cashPaidNioAmount,
+            cashPaidUsdAmount = record.cashPaidUsdAmount
         )
     }
 
@@ -309,7 +323,9 @@ object ReceiptImageGenerator {
             cashPaidAmount = record.cashPaidAmount,
             cashPaidCurrency = record.cashPaidCurrency,
             exchangeRate = record.exchangeRateUsed,
-            changeProvider = record.changeProvider
+            changeProvider = record.changeProvider,
+            cashPaidNioAmount = record.cashPaidNioAmount,
+            cashPaidUsdAmount = record.cashPaidUsdAmount
         )
     }
 
@@ -319,12 +335,14 @@ object ReceiptImageGenerator {
     fun generateDriverSettlementReportBitmap(
         courierName: String,
         records: List<SavedQuoteRecord>,
-        currencySymbol: String
+        currencySymbol: String,
+        exchangeRate: Double = 36.60
     ): Bitmap {
         val activeRecords = records.filter { it.orderStatus != OrderStatus.CANCELADO }
         val totalDeliveries = activeRecords.size
         val cashAndMixedRecords = activeRecords.filter { it.paymentMethod == PaymentMethodType.CASH || it.paymentMethod == PaymentMethodType.MIXED }
 
+        val cashSummary = calculateCourierCashCurrencySummary(activeRecords, exchangeRate)
         val totalCashDriverDeducted = activeRecords.sumOf { it.driverCashRetained }
         val totalCashStoreOwed = activeRecords.sumOf { it.storeCashOwedByDriver }
         val totalStoreChangeAdvance = activeRecords.sumOf { it.effectiveStoreChangeAdvance }
@@ -336,7 +354,7 @@ object ReceiptImageGenerator {
         val totalElectronicPaidToDriver = electronicPaid.sumOf { it.driverPendingFromStore }
         val totalElectronicPendingToDriver = electronicPending.sumOf { it.driverPendingFromStore }
 
-        val height = 1500
+        val height = 1760
         val bitmap = Bitmap.createBitmap(BITMAP_WIDTH, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(COLOR_BG)
@@ -455,6 +473,48 @@ object ReceiptImageGenerator {
         }
         canvas.drawText(depositNote, 80f, y + 190f, paint)
 
+        y += 280f
+
+        // Card 4: Efectivo en Mano por Moneda (Córdobas y Dólares)
+        val currencyCardRect = RectF(50f, y, BITMAP_WIDTH - 50f, y + 260f)
+        paint.color = COLOR_BLUE_BG
+        canvas.drawRoundRect(currencyCardRect, 28f, 28f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 3f
+        paint.color = COLOR_BLUE
+        canvas.drawRoundRect(currencyCardRect, 28f, 28f, paint)
+        paint.style = Paint.Style.FILL
+
+        paint.color = COLOR_BLUE
+        paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        paint.textSize = 28f
+        canvas.drawText("Efectivo en Mano por Moneda (C$ y $):", 80f, y + 58f, paint)
+
+        paint.color = COLOR_TEXT_MAIN
+        paint.textSize = 38f
+        canvas.drawText(
+            "🇳🇮 Córdobas: ${RoutingAndFareCalculator.formatMoney(cashSummary.totalNioInHand, "C$")}",
+            80f,
+            y + 120f,
+            paint
+        )
+        canvas.drawText(
+            "🇺🇸 Dólares: ${RoutingAndFareCalculator.formatMoney(cashSummary.totalUsdInHand, "$")} (≈ ${RoutingAndFareCalculator.formatMoney(cashSummary.totalUsdEquivalentInNio, "C$")})",
+            80f,
+            y + 175f,
+            paint
+        )
+
+        paint.textSize = 22f
+        paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        paint.color = COLOR_TEXT_MUTED
+        canvas.drawText(
+            "${cashSummary.activeCashOrderCount} entregas en efectivo/mixto • Tarifa retenida en mano: ${RoutingAndFareCalculator.formatMoney(cashSummary.totalDriverCashRetained, currencySymbol)}",
+            80f,
+            y + 225f,
+            paint
+        )
+
         // Footer
         val footerDate = SimpleDateFormat("dd/MM/yyyy hh:mm a", Locale.US).format(Date())
         paint.textSize = 22f
@@ -493,7 +553,9 @@ object ReceiptImageGenerator {
         template: String = "",
         cashPaidAmount: Double = 0.0,
         cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
-        exchangeRate: Double = 36.60
+        exchangeRate: Double = 36.60,
+        cashPaidNioAmount: Double = 0.0,
+        cashPaidUsdAmount: Double = 0.0
     ): Bitmap {
         val checkTemplate = template.isNotBlank()
         val isMixed = paymentMethod == PaymentMethodType.MIXED
@@ -503,14 +565,17 @@ object ReceiptImageGenerator {
             PaymentMethodType.MIXED -> mixed.cashToCollect
             else -> 0.0
         }
-        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+        val hasCashSpec = cashPaidAmount > 0.009 || cashPaidNioAmount > 0.009 || cashPaidUsdAmount > 0.009
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && hasCashSpec) {
             calculateCashChange(
                 cashToCollectInBase = cashToCollectForChange,
                 paidAmount = cashPaidAmount,
                 paidCurrency = cashPaidCurrency,
                 baseCurrencySymbol = currencySymbol,
                 exchangeRate = exchangeRate,
-                requestedChangeProvider = ChangeProvider.NONE
+                requestedChangeProvider = ChangeProvider.NONE,
+                paidNioAmount = cashPaidNioAmount,
+                paidUsdAmount = cashPaidUsdAmount
             )
         } else null
         val showPaidCashRow = changeDetails != null && changeDetails.hasCashPaymentSpecified
@@ -773,12 +838,8 @@ object ReceiptImageGenerator {
                 canvas.drawText(paidLabel, 80f, rY, paint)
                 paint.color = COLOR_TEXT_MAIN
                 paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                val paidVal = if (changeDetails.isForeignCurrencyPayment) {
-                    "${RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, changeDetails.paidCurrency.symbol)} (${RoutingAndFareCalculator.formatMoney(changeDetails.equivalentPaidInBase, currencySymbol)})"
-                } else {
-                    RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, currencySymbol)
-                }
-                canvas.drawText(paidVal, BITMAP_WIDTH - 340f, rY, paint)
+                val paidVal = formatCompactCashPaidForReceipt(changeDetails, currencySymbol)
+                canvas.drawText(paidVal, BITMAP_WIDTH - 400f, rY, paint)
                 rY += 50f
             }
 
@@ -976,7 +1037,9 @@ object ReceiptImageGenerator {
         cashPaidAmount: Double = 0.0,
         cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
         exchangeRate: Double = 36.60,
-        changeProvider: ChangeProvider = ChangeProvider.NONE
+        changeProvider: ChangeProvider = ChangeProvider.NONE,
+        cashPaidNioAmount: Double = 0.0,
+        cashPaidUsdAmount: Double = 0.0
     ): Bitmap {
         val checkTemplate = template.isNotBlank()
         val isMixed = paymentMethod == PaymentMethodType.MIXED
@@ -986,14 +1049,17 @@ object ReceiptImageGenerator {
             PaymentMethodType.MIXED -> baseMixed.cashToCollect
             else -> 0.0
         }
-        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+        val hasCashSpec = cashPaidAmount > 0.009 || cashPaidNioAmount > 0.009 || cashPaidUsdAmount > 0.009
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && hasCashSpec) {
             calculateCashChange(
                 cashToCollectInBase = cashToCollectForChange,
                 paidAmount = cashPaidAmount,
                 paidCurrency = cashPaidCurrency,
                 baseCurrencySymbol = currencySymbol,
                 exchangeRate = exchangeRate,
-                requestedChangeProvider = changeProvider
+                requestedChangeProvider = changeProvider,
+                paidNioAmount = cashPaidNioAmount,
+                paidUsdAmount = cashPaidUsdAmount
             )
         } else null
         val storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
@@ -1225,12 +1291,8 @@ object ReceiptImageGenerator {
                 canvas.drawText("Cliente paga con:", 80f, rY, paint)
                 paint.color = COLOR_TEXT_MAIN
                 paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                val paidVal = if (changeDetails.isForeignCurrencyPayment) {
-                    "${RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, changeDetails.paidCurrency.symbol)} (${RoutingAndFareCalculator.formatMoney(changeDetails.equivalentPaidInBase, currencySymbol)})"
-                } else {
-                    RoutingAndFareCalculator.formatMoney(changeDetails.paidAmount, currencySymbol)
-                }
-                canvas.drawText(paidVal, BITMAP_WIDTH - 340f, rY, paint)
+                val paidVal = formatCompactCashPaidForReceipt(changeDetails, currencySymbol)
+                canvas.drawText(paidVal, BITMAP_WIDTH - 400f, rY, paint)
                 rY += 50f
             }
 
@@ -1475,6 +1537,26 @@ object ReceiptImageGenerator {
         canvas.drawText("${storeName.ifBlank { "ColorShop Delivery" }} • Hoja Interna para Repartidor", 60f, y + 25f, paint)
 
         return bitmap
+    }
+
+    private fun formatCompactCashPaidForReceipt(
+        details: com.rapiflete.delivery.model.CashChangeDetails,
+        currencySymbol: String
+    ): String {
+        if (details.paidCurrency == CashPaymentCurrency.MIXED_NIO_USD) {
+            return when {
+                details.paidUsdAmount > 0.009 && details.paidNioAmount > 0.009 ->
+                    "${RoutingAndFareCalculator.formatMoney(details.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(details.paidNioAmount, "C$")} (${RoutingAndFareCalculator.formatMoney(details.equivalentPaidInBase, currencySymbol)})"
+                details.paidUsdAmount > 0.009 ->
+                    "${RoutingAndFareCalculator.formatMoney(details.paidUsdAmount, "$")} (${RoutingAndFareCalculator.formatMoney(details.equivalentPaidInBase, currencySymbol)})"
+                else -> RoutingAndFareCalculator.formatMoney(details.paidNioAmount, "C$")
+            }
+        }
+        return if (details.isForeignCurrencyPayment) {
+            "${RoutingAndFareCalculator.formatMoney(details.paidAmount, details.paidCurrency.symbol)} (${RoutingAndFareCalculator.formatMoney(details.equivalentPaidInBase, currencySymbol)})"
+        } else {
+            RoutingAndFareCalculator.formatMoney(details.paidAmount, currencySymbol)
+        }
     }
 
     private fun cleanDestinationLabel(label: String): String {

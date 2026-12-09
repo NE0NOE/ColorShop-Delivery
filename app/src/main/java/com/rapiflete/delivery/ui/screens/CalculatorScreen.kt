@@ -165,6 +165,8 @@ fun CalculatorScreen(
     onPartialTransferAmountChanged: (String) -> Unit = {},
     onPartialCashAmountChanged: (String) -> Unit = {},
     onCashPaidAmountChanged: (String) -> Unit = {},
+    onCashPaidNioAmountChanged: (String) -> Unit = {},
+    onCashPaidUsdAmountChanged: (String) -> Unit = {},
     onSelectCashPaidCurrency: (CashPaymentCurrency) -> Unit = {},
     onSelectChangeProvider: (ChangeProvider) -> Unit = {},
     onClearCashPaidDetails: () -> Unit = {},
@@ -260,7 +262,9 @@ fun CalculatorScreen(
                 partialTransferAmount = uiState.partialTransferAmount,
                 cashPaidAmount = uiState.cashPaidAmount,
                 cashPaidCurrency = uiState.cashPaidCurrency,
-                changeProvider = uiState.changeProvider
+                changeProvider = uiState.changeProvider,
+                cashPaidNioAmount = uiState.cashPaidNioAmount,
+                cashPaidUsdAmount = uiState.cashPaidUsdAmount
             )
             copyToClipboard(context, "Despacho ColorShop", dispatchText)
             if (cfg.defaultShareFormat == ShareOutputFormat.IMAGE_RECEIPT) {
@@ -283,7 +287,9 @@ fun CalculatorScreen(
                     partialTransferAmount = uiState.partialTransferAmount,
                     cashPaidAmount = uiState.cashPaidAmount,
                     cashPaidCurrency = uiState.cashPaidCurrency,
-                    changeProvider = uiState.changeProvider
+                    changeProvider = uiState.changeProvider,
+                    cashPaidNioAmount = uiState.cashPaidNioAmount,
+                    cashPaidUsdAmount = uiState.cashPaidUsdAmount
                 )
                 val imageUri = ReceiptImageGenerator.saveBitmapToShareCache(
                     context,
@@ -1756,7 +1762,10 @@ fun CalculatorScreen(
                                             fontWeight = FontWeight.Bold,
                                             color = ColorShopDeepPlum
                                         )
-                                        if (uiState.cashPaidAmountInput.isNotBlank()) {
+                                        if (uiState.cashPaidAmountInput.isNotBlank() ||
+                                            uiState.cashPaidNioInput.isNotBlank() ||
+                                            uiState.cashPaidUsdInput.isNotBlank()
+                                        ) {
                                             Text(
                                                 text = "Limpiar ✕",
                                                 fontSize = 10.sp,
@@ -1767,22 +1776,27 @@ fun CalculatorScreen(
                                         }
                                     }
 
-                                    // Selector de moneda con la que paga el cliente
+                                    // Selector de moneda con la que paga el cliente (Córdobas, Dólares o Mixto C$ + $)
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         CashPaymentCurrency.entries.forEach { currencyOption ->
                                             val isSelected = uiState.cashPaidCurrency == currencyOption
+                                            val shortTitle = when (currencyOption) {
+                                                CashPaymentCurrency.NIO -> "🇳🇮 C$"
+                                                CashPaymentCurrency.USD -> "🇺🇸 ${'$'}"
+                                                CashPaymentCurrency.MIXED_NIO_USD -> "🔄 C$ + ${'$'}"
+                                            }
                                             FilterChip(
                                                 selected = isSelected,
                                                 onClick = { onSelectCashPaidCurrency(currencyOption) },
                                                 label = {
-                                                    val flag = if (currencyOption == CashPaymentCurrency.NIO) "🇳🇮 " else "🇺🇸 "
                                                     Text(
-                                                        text = "$flag${currencyOption.displayName}",
+                                                        text = shortTitle,
                                                         fontSize = 11.sp,
-                                                        fontWeight = FontWeight.Bold
+                                                        fontWeight = FontWeight.Bold,
+                                                        maxLines = 1
                                                     )
                                                 },
                                                 modifier = Modifier.weight(1f),
@@ -1794,8 +1808,10 @@ fun CalculatorScreen(
                                         }
                                     }
 
-                                    // Referencia rápida de Tipo de Cambio cuando paga en Dólares
-                                    if (uiState.cashPaidCurrency == CashPaymentCurrency.USD) {
+                                    // Referencia rápida de Tipo de Cambio cuando paga en Dólares o Mixto (C$ + $)
+                                    if (uiState.cashPaidCurrency == CashPaymentCurrency.USD ||
+                                        uiState.cashPaidCurrency == CashPaymentCurrency.MIXED_NIO_USD
+                                    ) {
                                         val safeRate = if (cfg.usdExchangeRate > 0.0) cfg.usdExchangeRate else 36.60
                                         val equivUsdToPay = cashToCollectForChange / safeRate
                                         Surface(
@@ -1828,102 +1844,217 @@ fun CalculatorScreen(
                                         }
                                     }
 
-                                    // Chips rápidos dinámicos según el total real a cobrar (producto + envío)
-                                    val quickDenoms = RoutingAndFareCalculator.suggestQuickCashTenderAmounts(
-                                        cashToCollectInBase = cashToCollectForChange,
-                                        paidCurrency = uiState.cashPaidCurrency,
-                                        baseCurrencySymbol = cur,
-                                        exchangeRate = cfg.usdExchangeRate
-                                    )
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        val exactInPaidCurrency = if (uiState.cashPaidCurrency == CashPaymentCurrency.USD && cur != "$") {
-                                            val rate = if (cfg.usdExchangeRate > 0.0) cfg.usdExchangeRate else 36.60
-                                            kotlin.math.round((cashToCollectForChange / rate) * 100.0) / 100.0
-                                        } else {
-                                            cashToCollectForChange
-                                        }
-                                        FilterChip(
-                                            selected = uiState.cashPaidAmount > 0.009 && kotlin.math.abs(uiState.cashPaidAmount - exactInPaidCurrency) < 0.02,
-                                            onClick = {
-                                                val txt = if (exactInPaidCurrency % 1.0 == 0.0) {
-                                                    exactInPaidCurrency.toInt().toString()
-                                                } else {
-                                                    String.format(Locale.US, "%.2f", exactInPaidCurrency)
-                                                }
-                                                onCashPaidAmountChanged(txt)
-                                            },
-                                            label = { Text("Exacto", fontSize = 10.5.sp, fontWeight = FontWeight.Bold) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = Color(0xFF2E7D32),
-                                                selectedLabelColor = Color.White
-                                            )
-                                        )
-                                        quickDenoms.forEach { denom ->
-                                            val isSelectedDenom = kotlin.math.abs(uiState.cashPaidAmount - denom) < 0.01
-                                            FilterChip(
-                                                selected = isSelectedDenom,
-                                                onClick = { onCashPaidAmountChanged(denom.toInt().toString()) },
-                                                label = {
-                                                    Text(
-                                                        text = RoutingAndFareCalculator.formatMoney(denom, uiState.cashPaidCurrency.symbol),
-                                                        fontSize = 10.5.sp,
-                                                        fontWeight = FontWeight.Bold
+                                    if (uiState.cashPaidCurrency == CashPaymentCurrency.MIXED_NIO_USD) {
+                                        val safeRate = if (cfg.usdExchangeRate > 0.0) cfg.usdExchangeRate else 36.60
+                                        val remainingNioAfterUsd = kotlin.math.round(
+                                            (cashToCollectForChange - (uiState.cashPaidUsdAmount * safeRate)).coerceAtLeast(0.0) * 100.0
+                                        ) / 100.0
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            listOf(5.0, 10.0, 20.0, 50.0).forEach { usdDenom ->
+                                                val isSel = kotlin.math.abs(uiState.cashPaidUsdAmount - usdDenom) < 0.01
+                                                FilterChip(
+                                                    selected = isSel,
+                                                    onClick = { onCashPaidUsdAmountChanged(usdDenom.toInt().toString()) },
+                                                    label = {
+                                                        Text(
+                                                            text = RoutingAndFareCalculator.formatMoney(usdDenom, "$"),
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    },
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = ColorShopPrimary,
+                                                        selectedLabelColor = Color.White
                                                     )
+                                                )
+                                            }
+                                            if (uiState.cashPaidUsdAmount > 0.009 && remainingNioAfterUsd > 0.009) {
+                                                val isExactRem = kotlin.math.abs(uiState.cashPaidNioAmount - remainingNioAfterUsd) < 0.02
+                                                FilterChip(
+                                                    selected = isExactRem,
+                                                    onClick = {
+                                                        val txt = if (remainingNioAfterUsd % 1.0 == 0.0) {
+                                                            remainingNioAfterUsd.toInt().toString()
+                                                        } else {
+                                                            String.format(Locale.US, "%.2f", remainingNioAfterUsd)
+                                                        }
+                                                        onCashPaidNioAmountChanged(txt)
+                                                    },
+                                                    label = {
+                                                        Text(
+                                                            text = "Resto exacto: ${RoutingAndFareCalculator.formatMoney(remainingNioAfterUsd, "C$")}",
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    },
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = Color(0xFF2E7D32),
+                                                        selectedLabelColor = Color.White
+                                                    )
+                                                )
+                                            }
+                                            listOf(100.0, 200.0, 500.0).forEach { nioDenom ->
+                                                val isSel = kotlin.math.abs(uiState.cashPaidNioAmount - nioDenom) < 0.01
+                                                FilterChip(
+                                                    selected = isSel,
+                                                    onClick = { onCashPaidNioAmountChanged(nioDenom.toInt().toString()) },
+                                                    label = {
+                                                        Text(
+                                                            text = RoutingAndFareCalculator.formatMoney(nioDenom, "C$"),
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    },
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = ColorShopTertiaryBlue,
+                                                        selectedLabelColor = Color.White
+                                                    )
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = uiState.cashPaidUsdInput,
+                                                onValueChange = onCashPaidUsdAmountChanged,
+                                                label = { Text("Dólares (${'$'})", fontSize = 10.5.sp) },
+                                                placeholder = { Text("Ej. 20", fontSize = 11.sp) },
+                                                prefix = { Text("${'$'} ", fontWeight = FontWeight.Bold, color = ColorShopPrimary) },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedBorderColor = ColorShopPrimary,
+                                                    unfocusedBorderColor = ColorShopSurfaceHigh
+                                                ),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            OutlinedTextField(
+                                                value = uiState.cashPaidNioInput,
+                                                onValueChange = onCashPaidNioAmountChanged,
+                                                label = { Text("Córdobas (C$)", fontSize = 10.5.sp) },
+                                                placeholder = { Text("Ej. 200", fontSize = 11.sp) },
+                                                prefix = { Text("C$ ", fontWeight = FontWeight.Bold, color = ColorShopPrimary) },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedBorderColor = ColorShopPrimary,
+                                                    unfocusedBorderColor = ColorShopSurfaceHigh
+                                                ),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    } else {
+                                        // Chips rápidos dinámicos según el total real a cobrar (producto + envío)
+                                        val quickDenoms = RoutingAndFareCalculator.suggestQuickCashTenderAmounts(
+                                            cashToCollectInBase = cashToCollectForChange,
+                                            paidCurrency = uiState.cashPaidCurrency,
+                                            baseCurrencySymbol = cur,
+                                            exchangeRate = cfg.usdExchangeRate
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            val exactInPaidCurrency = if (uiState.cashPaidCurrency == CashPaymentCurrency.USD && cur != "$") {
+                                                val rate = if (cfg.usdExchangeRate > 0.0) cfg.usdExchangeRate else 36.60
+                                                kotlin.math.round((cashToCollectForChange / rate) * 100.0) / 100.0
+                                            } else {
+                                                cashToCollectForChange
+                                            }
+                                            FilterChip(
+                                                selected = uiState.cashPaidAmount > 0.009 && kotlin.math.abs(uiState.cashPaidAmount - exactInPaidCurrency) < 0.02,
+                                                onClick = {
+                                                    val txt = if (exactInPaidCurrency % 1.0 == 0.0) {
+                                                        exactInPaidCurrency.toInt().toString()
+                                                    } else {
+                                                        String.format(Locale.US, "%.2f", exactInPaidCurrency)
+                                                    }
+                                                    onCashPaidAmountChanged(txt)
                                                 },
+                                                label = { Text("Exacto", fontSize = 10.5.sp, fontWeight = FontWeight.Bold) },
                                                 colors = FilterChipDefaults.filterChipColors(
-                                                    selectedContainerColor = ColorShopPrimary,
+                                                    selectedContainerColor = Color(0xFF2E7D32),
                                                     selectedLabelColor = Color.White
                                                 )
                                             )
+                                            quickDenoms.forEach { denom ->
+                                                val isSelectedDenom = kotlin.math.abs(uiState.cashPaidAmount - denom) < 0.01
+                                                FilterChip(
+                                                    selected = isSelectedDenom,
+                                                    onClick = { onCashPaidAmountChanged(denom.toInt().toString()) },
+                                                    label = {
+                                                        Text(
+                                                            text = RoutingAndFareCalculator.formatMoney(denom, uiState.cashPaidCurrency.symbol),
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    },
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = ColorShopPrimary,
+                                                        selectedLabelColor = Color.White
+                                                    )
+                                                )
+                                            }
                                         }
+
+                                        // Campo para digitar monto exacto entregado por el cliente
+                                        OutlinedTextField(
+                                            value = uiState.cashPaidAmountInput,
+                                            onValueChange = onCashPaidAmountChanged,
+                                            label = {
+                                                Text(
+                                                    "¿Con cuánto paga el cliente? (${uiState.cashPaidCurrency.symbol})",
+                                                    fontSize = 11.sp
+                                                )
+                                            },
+                                            placeholder = {
+                                                Text(
+                                                    if (uiState.cashPaidCurrency == CashPaymentCurrency.NIO) "Ej. 500 o 1000" else "Ej. 20 o 50",
+                                                    fontSize = 11.sp
+                                                )
+                                            },
+                                            prefix = {
+                                                Text(
+                                                    "${uiState.cashPaidCurrency.symbol} ",
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = ColorShopPrimary
+                                                )
+                                            },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedBorderColor = ColorShopPrimary,
+                                                unfocusedBorderColor = ColorShopSurfaceHigh
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
                                     }
 
-                                    // Campo para digitar monto exacto entregado por el cliente
-                                    OutlinedTextField(
-                                        value = uiState.cashPaidAmountInput,
-                                        onValueChange = onCashPaidAmountChanged,
-                                        label = {
-                                            Text(
-                                                "¿Con cuánto paga el cliente? (${uiState.cashPaidCurrency.symbol})",
-                                                fontSize = 11.sp
-                                            )
-                                        },
-                                        placeholder = {
-                                            Text(
-                                                if (uiState.cashPaidCurrency == CashPaymentCurrency.NIO) "Ej. 500 o 1000" else "Ej. 20 o 50",
-                                                fontSize = 11.sp
-                                            )
-                                        },
-                                        prefix = {
-                                            Text(
-                                                "${uiState.cashPaidCurrency.symbol} ",
-                                                fontWeight = FontWeight.Bold,
-                                                color = ColorShopPrimary
-                                            )
-                                        },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = ColorShopPrimary,
-                                            unfocusedBorderColor = ColorShopSurfaceHigh
-                                        ),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-
                                     // Resultado del cálculo de cambio y selección de quién entrega el cambio
-                                    if (uiState.cashPaidAmount > 0.009) {
+                                    val hasCashSpec = uiState.cashPaidAmount > 0.009 ||
+                                        uiState.cashPaidNioAmount > 0.009 ||
+                                        uiState.cashPaidUsdAmount > 0.009
+                                    if (hasCashSpec) {
                                         val changeDetails = calculateCashChange(
                                             cashToCollectInBase = cashToCollectForChange,
                                             paidAmount = uiState.cashPaidAmount,
                                             paidCurrency = uiState.cashPaidCurrency,
                                             baseCurrencySymbol = cur,
                                             exchangeRate = cfg.usdExchangeRate,
-                                            requestedChangeProvider = uiState.changeProvider
+                                            requestedChangeProvider = uiState.changeProvider,
+                                            paidNioAmount = uiState.cashPaidNioAmount,
+                                            paidUsdAmount = uiState.cashPaidUsdAmount
                                         )
                                         when {
                                             changeDetails.isInsufficient -> {
@@ -2071,7 +2202,9 @@ fun CalculatorScreen(
                                 cashPaidAmount = uiState.cashPaidAmount,
                                 cashPaidCurrency = uiState.cashPaidCurrency,
                                 usdExchangeRate = cfg.usdExchangeRate,
-                                changeProvider = uiState.changeProvider
+                                changeProvider = uiState.changeProvider,
+                                cashPaidNioAmount = uiState.cashPaidNioAmount,
+                                cashPaidUsdAmount = uiState.cashPaidUsdAmount
                             )
                             Surface(
                                 color = ColorShopSurfaceLow.copy(alpha = 0.5f),
@@ -2299,7 +2432,9 @@ fun CalculatorScreen(
                                 partialTransferAmount = uiState.partialTransferAmount,
                                 cashPaidAmount = uiState.cashPaidAmount,
                                 cashPaidCurrency = uiState.cashPaidCurrency,
-                                changeProvider = uiState.changeProvider
+                                changeProvider = uiState.changeProvider,
+                                cashPaidNioAmount = uiState.cashPaidNioAmount,
+                                cashPaidUsdAmount = uiState.cashPaidUsdAmount
                             )
                             copyToClipboard(context, "Cotización ColorShop", summary)
                             if (cfg.defaultShareFormat == ShareOutputFormat.IMAGE_RECEIPT) {
@@ -2321,7 +2456,9 @@ fun CalculatorScreen(
                                     receiptNumber = receiptCode,
                                     partialTransferAmount = uiState.partialTransferAmount,
                                     cashPaidAmount = uiState.cashPaidAmount,
-                                    cashPaidCurrency = uiState.cashPaidCurrency
+                                    cashPaidCurrency = uiState.cashPaidCurrency,
+                                    cashPaidNioAmount = uiState.cashPaidNioAmount,
+                                    cashPaidUsdAmount = uiState.cashPaidUsdAmount
                                 )
                                 val imageUri = ReceiptImageGenerator.saveBitmapToShareCache(
                                     context,

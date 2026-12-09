@@ -324,6 +324,19 @@ object RoutingAndFareCalculator {
     }
 
     fun formatCashPaidDisplay(details: CashChangeDetails, currencySymbol: String): String {
+        if (details.paidCurrency == CashPaymentCurrency.MIXED_NIO_USD) {
+            val rateStr = String.format(Locale.US, "%.2f", details.exchangeRate)
+            return when {
+                details.paidUsdAmount > 0.009 && details.paidNioAmount > 0.009 -> {
+                    val usdEquiv = details.paidUsdAmount * details.exchangeRate
+                    "${formatMoney(details.paidUsdAmount, "$")} (equiv. ${formatMoney(usdEquiv, "C$")}) + ${formatMoney(details.paidNioAmount, "C$")} = ${formatMoney(details.equivalentPaidInBase, currencySymbol)} al T/C $rateStr"
+                }
+                details.paidUsdAmount > 0.009 -> {
+                    "${formatMoney(details.paidUsdAmount, "$")} (equiv. ${formatMoney(details.equivalentPaidInBase, currencySymbol)} al T/C $rateStr)"
+                }
+                else -> formatMoney(details.paidNioAmount, "C$")
+            }
+        }
         val paidStr = formatMoney(details.paidAmount, details.paidCurrency.symbol)
         return if (details.isForeignCurrencyPayment) {
             val rateStr = String.format(Locale.US, "%.2f", details.exchangeRate)
@@ -484,7 +497,9 @@ object RoutingAndFareCalculator {
         partialTransferAmount: Double = 0.0,
         cashPaidAmount: Double = 0.0,
         cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
-        changeProvider: ChangeProvider = ChangeProvider.NONE
+        changeProvider: ChangeProvider = ChangeProvider.NONE,
+        cashPaidNioAmount: Double = 0.0,
+        cashPaidUsdAmount: Double = 0.0
     ): String {
         val cur = config.currencySymbol
         val deliveryFee = quote.effectiveTotal
@@ -497,14 +512,17 @@ object RoutingAndFareCalculator {
             PaymentMethodType.MIXED -> mixed?.cashToCollect ?: 0.0
             else -> 0.0
         }
-        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+        val hasCashSpec = cashPaidAmount > 0.009 || cashPaidNioAmount > 0.009 || cashPaidUsdAmount > 0.009
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && hasCashSpec) {
             calculateCashChange(
                 cashToCollectInBase = cashToCollectForChange,
                 paidAmount = cashPaidAmount,
                 paidCurrency = cashPaidCurrency,
                 baseCurrencySymbol = cur,
                 exchangeRate = config.usdExchangeRate,
-                requestedChangeProvider = changeProvider
+                requestedChangeProvider = changeProvider,
+                paidNioAmount = cashPaidNioAmount,
+                paidUsdAmount = cashPaidUsdAmount
             )
         } else null
         val customerChangeText = changeDetails?.let { formatCashChangeForCustomer(it, cur) }.orEmpty()
@@ -788,20 +806,25 @@ object RoutingAndFareCalculator {
         cashPaidAmount: Double = 0.0,
         cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
         usdExchangeRate: Double = 36.60,
-        changeProvider: ChangeProvider = ChangeProvider.NONE
+        changeProvider: ChangeProvider = ChangeProvider.NONE,
+        cashPaidNioAmount: Double = 0.0,
+        cashPaidUsdAmount: Double = 0.0
     ): String {
         val cur = currencySymbol
         val grandTotal = productAmount + deliveryFee
+        val hasCashSpec = cashPaidAmount > 0.009 || cashPaidNioAmount > 0.009 || cashPaidUsdAmount > 0.009
         return when (paymentMethod) {
             PaymentMethodType.CASH -> {
-                val changeDetails = if (cashPaidAmount > 0.009) {
+                val changeDetails = if (hasCashSpec) {
                     calculateCashChange(
                         cashToCollectInBase = grandTotal,
                         paidAmount = cashPaidAmount,
                         paidCurrency = cashPaidCurrency,
                         baseCurrencySymbol = cur,
                         exchangeRate = usdExchangeRate,
-                        requestedChangeProvider = changeProvider
+                        requestedChangeProvider = changeProvider,
+                        paidNioAmount = cashPaidNioAmount,
+                        paidUsdAmount = cashPaidUsdAmount
                     )
                 } else null
                 when {
@@ -841,14 +864,16 @@ object RoutingAndFareCalculator {
             }
             PaymentMethodType.MIXED -> {
                 val baseMixed = calculateMixedPaymentSettlement(productAmount, deliveryFee, partialTransferAmount)
-                val changeDetails = if (cashPaidAmount > 0.009) {
+                val changeDetails = if (hasCashSpec) {
                     calculateCashChange(
                         cashToCollectInBase = baseMixed.cashToCollect,
                         paidAmount = cashPaidAmount,
                         paidCurrency = cashPaidCurrency,
                         baseCurrencySymbol = cur,
                         exchangeRate = usdExchangeRate,
-                        requestedChangeProvider = changeProvider
+                        requestedChangeProvider = changeProvider,
+                        paidNioAmount = cashPaidNioAmount,
+                        paidUsdAmount = cashPaidUsdAmount
                     )
                 } else null
                 val storeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
@@ -896,7 +921,9 @@ object RoutingAndFareCalculator {
         partialTransferAmount: Double = 0.0,
         cashPaidAmount: Double = 0.0,
         cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
-        changeProvider: ChangeProvider = ChangeProvider.NONE
+        changeProvider: ChangeProvider = ChangeProvider.NONE,
+        cashPaidNioAmount: Double = 0.0,
+        cashPaidUsdAmount: Double = 0.0
     ): String {
         val cur = config.currencySymbol
         val deliveryFee = quote.effectiveTotal
@@ -909,14 +936,17 @@ object RoutingAndFareCalculator {
             PaymentMethodType.MIXED -> baseMixed?.cashToCollect ?: 0.0
             else -> 0.0
         }
-        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && cashPaidAmount > 0.009) {
+        val hasCashSpec = cashPaidAmount > 0.009 || cashPaidNioAmount > 0.009 || cashPaidUsdAmount > 0.009
+        val changeDetails = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) && hasCashSpec) {
             calculateCashChange(
                 cashToCollectInBase = cashToCollectForChange,
                 paidAmount = cashPaidAmount,
                 paidCurrency = cashPaidCurrency,
                 baseCurrencySymbol = cur,
                 exchangeRate = config.usdExchangeRate,
-                requestedChangeProvider = changeProvider
+                requestedChangeProvider = changeProvider,
+                paidNioAmount = cashPaidNioAmount,
+                paidUsdAmount = cashPaidUsdAmount
             )
         } else null
         val storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0

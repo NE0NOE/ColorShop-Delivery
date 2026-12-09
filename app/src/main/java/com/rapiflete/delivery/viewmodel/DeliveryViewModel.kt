@@ -75,6 +75,10 @@ data class DeliveryUiState(
     val cashPaidAmountInput: String = "",
     val cashPaidCurrency: CashPaymentCurrency = CashPaymentCurrency.NIO,
     val changeProvider: ChangeProvider = ChangeProvider.STORE,
+    val cashPaidNioAmount: Double = 0.0,
+    val cashPaidNioInput: String = "",
+    val cashPaidUsdAmount: Double = 0.0,
+    val cashPaidUsdInput: String = "",
     val isLoadingRouteOrLink: Boolean = false,
     val showPreferentialRateDialog: Boolean = false,
     val suggestedPreferentialRate: Double = 0.0,
@@ -160,6 +164,10 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 cashPaidAmountInput = "",
                 cashPaidCurrency = CashPaymentCurrency.NIO,
                 changeProvider = ChangeProvider.STORE,
+                cashPaidNioAmount = 0.0,
+                cashPaidNioInput = "",
+                cashPaidUsdAmount = 0.0,
+                cashPaidUsdInput = "",
                 manualAdjustment = 0.0,
                 customTotalOverride = null,
                 frozenDestination = null,
@@ -360,7 +368,11 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 partialTransferAmountInput = if (method == PaymentMethodType.MIXED && initialTransfer > 0.0) formatCleanAmount(initialTransfer) else state.partialTransferAmountInput,
                 partialCashAmountInput = if (method == PaymentMethodType.MIXED && grandTotal > 0.0) formatCleanAmount(cashRemaining) else state.partialCashAmountInput,
                 cashPaidAmount = if (clearCashPaid) 0.0 else state.cashPaidAmount,
-                cashPaidAmountInput = if (clearCashPaid) "" else state.cashPaidAmountInput
+                cashPaidAmountInput = if (clearCashPaid) "" else state.cashPaidAmountInput,
+                cashPaidNioAmount = if (clearCashPaid) 0.0 else state.cashPaidNioAmount,
+                cashPaidNioInput = if (clearCashPaid) "" else state.cashPaidNioInput,
+                cashPaidUsdAmount = if (clearCashPaid) 0.0 else state.cashPaidUsdAmount,
+                cashPaidUsdInput = if (clearCashPaid) "" else state.cashPaidUsdInput
             )
         }
     }
@@ -376,13 +388,39 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun onCashPaidNioAmountChanged(newInput: String) {
+        val clean = newInput.replace(",", ".").trim()
+        val parsed = clean.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        _uiState.update { state ->
+            state.copy(
+                cashPaidNioInput = newInput,
+                cashPaidNioAmount = parsed
+            )
+        }
+    }
+
+    fun onCashPaidUsdAmountChanged(newInput: String) {
+        val clean = newInput.replace(",", ".").trim()
+        val parsed = clean.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        _uiState.update { state ->
+            state.copy(
+                cashPaidUsdInput = newInput,
+                cashPaidUsdAmount = parsed
+            )
+        }
+    }
+
     fun selectCashPaidCurrency(currency: CashPaymentCurrency) {
         _uiState.update { state ->
             if (state.cashPaidCurrency == currency) state
             else state.copy(
                 cashPaidCurrency = currency,
                 cashPaidAmount = 0.0,
-                cashPaidAmountInput = ""
+                cashPaidAmountInput = "",
+                cashPaidNioAmount = 0.0,
+                cashPaidNioInput = "",
+                cashPaidUsdAmount = 0.0,
+                cashPaidUsdInput = ""
             )
         }
     }
@@ -392,7 +430,16 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun clearCashPaidDetails() {
-        _uiState.update { it.copy(cashPaidAmount = 0.0, cashPaidAmountInput = "") }
+        _uiState.update {
+            it.copy(
+                cashPaidAmount = 0.0,
+                cashPaidAmountInput = "",
+                cashPaidNioAmount = 0.0,
+                cashPaidNioInput = "",
+                cashPaidUsdAmount = 0.0,
+                cashPaidUsdInput = ""
+            )
+        }
     }
 
     fun onPartialTransferAmountChanged(newInput: String) {
@@ -824,14 +871,17 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             else -> 0.0
         }
 
-        val changeDetails = if ((state.selectedPaymentMethod == PaymentMethodType.CASH || state.selectedPaymentMethod == PaymentMethodType.MIXED) && state.cashPaidAmount > 0.009) {
+        val hasCashSpec = state.cashPaidAmount > 0.009 || state.cashPaidNioAmount > 0.009 || state.cashPaidUsdAmount > 0.009
+        val changeDetails = if ((state.selectedPaymentMethod == PaymentMethodType.CASH || state.selectedPaymentMethod == PaymentMethodType.MIXED) && hasCashSpec) {
             calculateCashChange(
                 cashToCollectInBase = cashToCollectForChange,
                 paidAmount = state.cashPaidAmount,
                 paidCurrency = state.cashPaidCurrency,
                 baseCurrencySymbol = state.config.currencySymbol,
                 exchangeRate = state.config.usdExchangeRate,
-                requestedChangeProvider = state.changeProvider
+                requestedChangeProvider = state.changeProvider,
+                paidNioAmount = state.cashPaidNioAmount,
+                paidUsdAmount = state.cashPaidUsdAmount
             )
         } else null
 
@@ -853,13 +903,20 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             cashPaidAmount = state.cashPaidAmount,
             cashPaidCurrency = state.cashPaidCurrency,
             usdExchangeRate = state.config.usdExchangeRate,
-            changeProvider = state.changeProvider
+            changeProvider = state.changeProvider,
+            cashPaidNioAmount = state.cashPaidNioAmount,
+            cashPaidUsdAmount = state.cashPaidUsdAmount
         )
 
         val surchargesList = mutableListOf<String>()
         if (productAmt > 0) surchargesList.add("Mercadería: ${state.config.currencySymbol}${productAmt.toInt()}")
         if (state.selectedPaymentMethod == PaymentMethodType.MIXED) {
             surchargesList.add("Abono Transf: ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} / Efectivo: ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}")
+        }
+        if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
+            surchargesList.add(
+                "Efectivo: ${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")}"
+            )
         }
         if (changeDetails != null && changeDetails.hasChangeDue) {
             val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
@@ -912,19 +969,25 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             paymentDetail = when (state.selectedPaymentMethod) {
                 PaymentMethodType.CASH -> {
                     val base = "Cobro Efectivo: ${RoutingAndFareCalculator.formatMoney(totalAmount, state.config.currencySymbol)}"
+                    val splitTag = if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
+                        " (${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")})"
+                    } else ""
                     if (changeDetails != null && changeDetails.hasChangeDue) {
                         val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
-                        "$base · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
-                    } else base
+                        "$base$splitTag · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
+                    } else "$base$splitTag"
                 }
                 PaymentMethodType.TRANSFER -> "Transf. ${state.selectedTransferBank.displayName} (${state.config.currencySymbol} ${totalAmount.toInt()})"
                 PaymentMethodType.POS -> "POS Tarjeta (${state.config.currencySymbol} ${totalAmount.toInt()})"
                 PaymentMethodType.MIXED -> {
                     val base = "Transf. ${state.selectedTransferBank.displayName} ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} + Efectivo ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}"
+                    val splitTag = if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
+                        " (${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")})"
+                    } else ""
                     if (changeDetails != null && changeDetails.hasChangeDue) {
                         val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
-                        "$base · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
-                    } else base
+                        "$base$splitTag · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
+                    } else "$base$splitTag"
                 }
             },
             receiptId = "#${state.currentReceiptCode}",
@@ -952,7 +1015,9 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             exchangeRateUsed = state.config.usdExchangeRate,
             changeProvider = changeDetails?.effectiveChangeProvider ?: ChangeProvider.NONE,
             changeAmount = changeDetails?.changeDueInBase ?: 0.0,
-            storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
+            storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0,
+            cashPaidNioAmount = changeDetails?.paidNioAmount ?: 0.0,
+            cashPaidUsdAmount = changeDetails?.paidUsdAmount ?: 0.0
         )
 
         val updatedHistory = listOf(record) + state.history
@@ -1020,6 +1085,10 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 cashPaidAmountInput = if (record.cashPaidAmount > 0.0) formatCleanAmount(record.cashPaidAmount) else "",
                 cashPaidCurrency = record.cashPaidCurrency,
                 changeProvider = if (record.changeProvider == ChangeProvider.NONE) ChangeProvider.STORE else record.changeProvider,
+                cashPaidNioAmount = record.cashPaidNioAmount,
+                cashPaidNioInput = if (record.cashPaidNioAmount > 0.0) formatCleanAmount(record.cashPaidNioAmount) else "",
+                cashPaidUsdAmount = record.cashPaidUsdAmount,
+                cashPaidUsdInput = if (record.cashPaidUsdAmount > 0.0) formatCleanAmount(record.cashPaidUsdAmount) else "",
                 selectedPaymentMethod = record.paymentMethod,
                 selectedTransferBank = restoredBank,
                 selectedCourier = restoredCourier,

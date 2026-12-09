@@ -324,7 +324,9 @@ class PreferencesRepository(context: Context) {
                         exchangeRateUsed = obj.optDouble("exchangeRateUsed", 36.60).takeIf { it > 0.0 } ?: 36.60,
                         changeProvider = runCatching { ChangeProvider.valueOf(obj.optString("changeProvider")) }.getOrDefault(ChangeProvider.NONE),
                         changeAmount = obj.optDouble("changeAmount", 0.0),
-                        storeChangeAdvance = obj.optDouble("storeChangeAdvance", 0.0)
+                        storeChangeAdvance = obj.optDouble("storeChangeAdvance", 0.0),
+                        cashPaidNioAmount = obj.optDouble("cashPaidNioAmount", 0.0),
+                        cashPaidUsdAmount = obj.optDouble("cashPaidUsdAmount", 0.0)
                     )
                 )
             }
@@ -378,6 +380,8 @@ class PreferencesRepository(context: Context) {
                 put("changeProvider", record.changeProvider.name)
                 put("changeAmount", record.changeAmount)
                 put("storeChangeAdvance", record.storeChangeAdvance)
+                put("cashPaidNioAmount", record.cashPaidNioAmount)
+                put("cashPaidUsdAmount", record.cashPaidUsdAmount)
             }
             arr.put(obj)
         }

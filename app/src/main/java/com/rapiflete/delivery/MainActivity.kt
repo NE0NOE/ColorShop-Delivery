@@ -121,6 +121,8 @@ class MainActivity : ComponentActivity() {
                                             onPartialTransferAmountChanged = viewModel::onPartialTransferAmountChanged,
                                             onPartialCashAmountChanged = viewModel::onPartialCashAmountChanged,
                                             onCashPaidAmountChanged = viewModel::onCashPaidAmountChanged,
+                                            onCashPaidNioAmountChanged = viewModel::onCashPaidNioAmountChanged,
+                                            onCashPaidUsdAmountChanged = viewModel::onCashPaidUsdAmountChanged,
                                             onSelectCashPaidCurrency = viewModel::selectCashPaidCurrency,
                                             onSelectChangeProvider = viewModel::selectChangeProvider,
                                             onClearCashPaidDetails = viewModel::clearCashPaidDetails,
