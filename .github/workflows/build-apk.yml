@@ -28,20 +28,20 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease
+      - name: Build Release APKs
+        run: ./gradlew assembleTiendaRelease assembleMotorizadoRelease
 
       - name: Prepare APKs
         run: |
           mkdir -p release-output
-          TAG_OR_VER="${GITHUB_REF_NAME:-v1.6.2}"
-          cp app/build/outputs/apk/release/app-release.apk "release-output/ColorShop-Delivery-${TAG_OR_VER}.apk"
-          cp app/build/outputs/apk/release/app-release.apk release-output/app-release.apk
+          TAG_OR_VER="${GITHUB_REF_NAME:-v2.0.0}"
+          cp app/build/outputs/apk/tienda/release/app-tienda-release.apk "release-output/ColorShop-Delivery-${TAG_OR_VER}.apk"
+          cp app/build/outputs/apk/motorizado/release/app-motorizado-release.apk "release-output/ColorShop-Motorizado-${TAG_OR_VER}.apk"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ColorShop-Delivery-${{ github.ref_name || 'v1.6.2' }}-apk
+          name: ColorShop-Delivery-${{ github.ref_name || 'v2.0.0' }}-apks
           path: release-output/*.apk
           retention-days: 30
 
@@ -50,6 +50,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-output/*.apk
+          overwrite_files: true
           generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
