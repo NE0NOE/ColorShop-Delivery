@@ -1,5 +1,8 @@
 package com.rapiflete.delivery.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.ImageDecoder
 import android.net.Uri
@@ -39,12 +42,15 @@ import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.HowToReg
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Pin
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SportsMotorsports
 import androidx.compose.material.icons.filled.Star
@@ -57,10 +63,13 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -97,6 +106,8 @@ fun CouriersScreen(
     onUpdateCourierVisibility: (String, Boolean, Boolean) -> Unit,
     onUpdateCourier: (CourierDriver) -> Unit = {},
     onDeleteCourier: (String) -> Unit = {},
+    onRegenerateToken: (String) -> Unit = {},
+    onToggleTokenActive: (String) -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -715,12 +726,15 @@ fun CouriersScreen(
                     onToggleIncludePhone = { checked ->
                         onUpdateCourierVisibility(courier.id, courier.includeNameInCustomerMessage, checked)
                     },
+                    onUpdateCourier = onUpdateCourier,
                     onEditRequest = {
                         courierToEdit = courier
                     },
                     onDeleteRequest = {
                         courierToDelete = courier
-                    }
+                    },
+                    onRegenerateToken = { onRegenerateToken(courier.id) },
+                    onToggleTokenActive = { onToggleTokenActive(courier.id) }
                 )
             }
 
@@ -1053,7 +1067,9 @@ private fun CourierDirectoryCard(
     onToggleIncludePhone: (Boolean) -> Unit,
     onUpdateCourier: (CourierDriver) -> Unit = {},
     onEditRequest: () -> Unit = {},
-    onDeleteRequest: () -> Unit = {}
+    onDeleteRequest: () -> Unit = {},
+    onRegenerateToken: () -> Unit = {},
+    onToggleTokenActive: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val isAvailable = courier.status == CourierStatus.AVAILABLE
@@ -1349,6 +1365,96 @@ private fun CourierDirectoryCard(
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            // Panel de Código / Token para la App ColorShop Motorizado
+            Surface(
+                color = if (courier.tokenActive) ColorShopSurfaceLow else Color(0xFFFFEBEE),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (courier.tokenActive) ColorShopPrimary.copy(alpha = 0.28f) else Color(0xFFD32F2F).copy(alpha = 0.35f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = if (courier.tokenActive) ColorShopPrimary else Color(0xFFD32F2F),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Token Motorizado: ${courier.accessToken.ifBlank { "----" }}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = ColorShopDeepPlum
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (courier.tokenActive) "Activo" else "Revocado",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (courier.tokenActive) Color(0xFF2E7D32) else Color(0xFFD32F2F)
+                            )
+                            Switch(
+                                checked = courier.tokenActive,
+                                onCheckedChange = { onToggleTokenActive() },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = Color(0xFF2E7D32)
+                                )
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Token Motorizado", courier.accessToken))
+                                Toast.makeText(context, "Código ${courier.accessToken} copiado", Toast.LENGTH_SHORT).show()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp), tint = ColorShopPrimary)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Copiar", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ColorShopPrimary)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onRegenerateToken()
+                                Toast.makeText(context, "Nuevo código generado para ${courier.name}", Toast.LENGTH_SHORT).show()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp), tint = ColorShopDeepPlum)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Regenerar", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ColorShopDeepPlum)
                         }
                     }
                 }

@@ -3,7 +3,10 @@ package com.rapiflete.delivery.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.firestore.ListenerRegistration
+import com.rapiflete.delivery.data.CloudSyncRepository
 import com.rapiflete.delivery.data.PreferencesRepository
+import com.rapiflete.delivery.model.ActiveSession
 import com.rapiflete.delivery.model.CashPaymentCurrency
 import com.rapiflete.delivery.model.CatalogProductPreset
 import com.rapiflete.delivery.model.ChangeProvider
@@ -12,18 +15,26 @@ import com.rapiflete.delivery.model.CourierStatus
 import com.rapiflete.delivery.model.DistanceCalculationMode
 import com.rapiflete.delivery.model.FrozenDestination
 import com.rapiflete.delivery.model.GeoCoordinate
+import com.rapiflete.delivery.model.LineCurrency
 import com.rapiflete.delivery.model.LocationSourceType
+import com.rapiflete.delivery.model.OrderComment
 import com.rapiflete.delivery.model.OrderStatus
+import com.rapiflete.delivery.model.PaymentLine
+import com.rapiflete.delivery.model.PaymentLineMethod
 import com.rapiflete.delivery.model.PaymentMethodType
 import com.rapiflete.delivery.model.QuoteBreakdown
 import com.rapiflete.delivery.model.RouteResult
 import com.rapiflete.delivery.model.SavedQuoteRecord
 import com.rapiflete.delivery.model.SpecialZoneRule
+import com.rapiflete.delivery.model.StaffMember
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.TransferBankType
+import com.rapiflete.delivery.model.UserRole
 import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
+import com.rapiflete.delivery.model.calculatePaymentLinesSummary
 import com.rapiflete.delivery.model.defaultCatalogProducts
+import com.rapiflete.delivery.model.generateRandomAccessToken
 import com.rapiflete.delivery.util.LocationParserAndFreezer
 import com.rapiflete.delivery.util.RoutingAndFareCalculator
 import com.rapiflete.delivery.util.ZoneDetector
@@ -86,7 +97,14 @@ data class DeliveryUiState(
     val isCurrentQuoteSaved: Boolean = false,
     val statusBannerMessage: String? = null,
     val errorMessage: String? = null,
-    val history: List<SavedQuoteRecord> = emptyList()
+    val history: List<SavedQuoteRecord> = emptyList(),
+    val activeSession: ActiveSession? = null,
+    val staffMembers: List<StaffMember> = emptyList(),
+    val isCloudConnected: Boolean = false,
+    val isAuthLoading: Boolean = false,
+    val authErrorMessage: String? = null,
+    val usePaymentBlocks: Boolean = false,
+    val paymentLines: List<PaymentLine> = emptyList()
 ) {
     /**
      * Genera el código numérico estructurado del recibo:
@@ -111,6 +129,13 @@ data class DeliveryUiState(
 class DeliveryViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = PreferencesRepository(application.applicationContext)
+    private val cloudSync = CloudSyncRepository(application.applicationContext, repository)
+
+    private var ordersListener: ListenerRegistration? = null
+    private var couriersListener: ListenerRegistration? = null
+    private var staffListener: ListenerRegistration? = null
+    private var configListener: ListenerRegistration? = null
+    private var tokenListener: ListenerRegistration? = null
 
     private val _uiState = MutableStateFlow(DeliveryUiState())
     val uiState: StateFlow<DeliveryUiState> = _uiState.asStateFlow()
@@ -121,6 +146,8 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val savedCouriers = repository.loadCouriers()
         val savedZones = repository.loadZones()
         val savedCatalog = repository.loadCatalogProducts()
+        val savedStaff = repository.loadStaffMembers()
+        val savedSession = repository.loadActiveSession()?.takeIf { it.role != UserRole.COURIER }
 
         _uiState.update {
             it.copy(
@@ -133,9 +160,117 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 selectedCourier = savedCouriers.firstOrNull(),
                 zones = savedZones,
                 catalogProducts = savedCatalog,
-                history = savedHistory
+                history = savedHistory,
+                staffMembers = savedStaff,
+                activeSession = savedSession,
+                isCloudConnected = cloudSync.isCloudAvailable
             )
         }
+
+        if (savedSession != null && cloudSync.isCloudAvailable) {
+            viewModelScope.launch {
+                val ok = cloudSync.refreshSessionIfCloud(savedSession)
+                if (ok) {
+                    startCloudSyncListeners(savedSession.accessToken)
+                } else {
+                    logout()
+                    _uiState.update { it.copy(authErrorMessage = "Tu código fue revocado o expiró. Ingresa nuevamente.") }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        stopCloudSyncListeners()
+    }
+
+    private fun stopCloudSyncListeners() {
+        ordersListener?.remove()
+        couriersListener?.remove()
+        staffListener?.remove()
+        configListener?.remove()
+        tokenListener?.remove()
+        ordersListener = null
+        couriersListener = null
+        staffListener = null
+        configListener = null
+        tokenListener = null
+    }
+
+    private fun startCloudSyncListeners(tokenCode: String) {
+        stopCloudSyncListeners()
+        if (!cloudSync.isCloudAvailable) return
+
+        ordersListener = cloudSync.observeStoreOrders { cloudOrders ->
+            repository.saveHistory(cloudOrders)
+            _uiState.update { it.copy(history = cloudOrders) }
+        }
+        couriersListener = cloudSync.observeCouriers { cloudCouriers ->
+            repository.saveCouriers(cloudCouriers)
+            _uiState.update { state ->
+                val currentSel = state.selectedCourier?.let { sel -> cloudCouriers.find { it.id == sel.id } }
+                    ?: cloudCouriers.firstOrNull()
+                state.copy(couriers = cloudCouriers, selectedCourier = currentSel)
+            }
+        }
+        staffListener = cloudSync.observeStaff { cloudStaff ->
+            repository.saveStaffMembers(cloudStaff)
+            _uiState.update { it.copy(staffMembers = cloudStaff) }
+        }
+        configListener = cloudSync.observeStoreConfig { cfg, zones, catalog ->
+            repository.saveConfig(cfg)
+            repository.saveZones(zones)
+            repository.saveCatalogProducts(catalog)
+            _uiState.update { state ->
+                state.copy(
+                    config = cfg,
+                    zones = zones,
+                    catalogProducts = catalog
+                ).recalculateQuote()
+            }
+        }
+        tokenListener = cloudSync.observeTokenValidity(tokenCode) {
+            logout()
+            _uiState.update { it.copy(authErrorMessage = "Tu código de acceso fue revocado desde Administración.") }
+        }
+    }
+
+    fun loginWithToken(code: String) {
+        if (_uiState.value.isAuthLoading) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthLoading = true, authErrorMessage = null) }
+            val result = cloudSync.loginWithToken(code, isDriverApp = false)
+            result.fold(
+                onSuccess = { session ->
+                    _uiState.update {
+                        it.copy(
+                            activeSession = session,
+                            isAuthLoading = false,
+                            authErrorMessage = null,
+                            isCloudConnected = cloudSync.isCloudAvailable
+                        )
+                    }
+                    if (cloudSync.isCloudAvailable) {
+                        startCloudSyncListeners(session.accessToken)
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isAuthLoading = false,
+                            authErrorMessage = err.message ?: "No se pudo validar el código."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun logout() {
+        stopCloudSyncListeners()
+        repository.saveActiveSession(null)
+        _uiState.update { it.copy(activeSession = null, authErrorMessage = null) }
     }
 
     fun onInputTextChanged(newText: String) {
@@ -181,7 +316,9 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 selectedZone = null,
                 suggestedZone = null,
                 showZoneConfirmDialog = false,
-                isPaymentPendingOnDelivery = false
+                isPaymentPendingOnDelivery = false,
+                usePaymentBlocks = false,
+                paymentLines = emptyList()
             )
         }
     }
@@ -242,6 +379,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val updated = _uiState.value.catalogProducts + newItem
         repository.saveCatalogProducts(updated)
         _uiState.update { it.copy(catalogProducts = updated) }
+        syncConfigToCloud()
     }
 
     fun updateCatalogProduct(item: CatalogProductPreset) {
@@ -254,18 +392,28 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val updated = _uiState.value.catalogProducts.map { if (it.id == normalized.id) normalized else it }
         repository.saveCatalogProducts(updated)
         _uiState.update { it.copy(catalogProducts = updated) }
+        syncConfigToCloud()
     }
 
     fun deleteCatalogProduct(id: String) {
         val updated = _uiState.value.catalogProducts.filterNot { it.id == id }
         repository.saveCatalogProducts(updated)
         _uiState.update { it.copy(catalogProducts = updated) }
+        syncConfigToCloud()
     }
 
     fun resetCatalogProductsToDefault() {
         val defaults = defaultCatalogProducts()
         repository.saveCatalogProducts(defaults)
         _uiState.update { it.copy(catalogProducts = defaults) }
+        syncConfigToCloud()
+    }
+
+    private fun syncConfigToCloud() {
+        val st = _uiState.value
+        viewModelScope.launch {
+            cloudSync.saveStoreConfig(st.config, st.zones, st.catalogProducts)
+        }
     }
 
     fun onOrderCommentsChanged(newComments: String) {
@@ -307,9 +455,13 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 selectedCourier = updatedSelected
             )
         }
+        updated.find { it.id == courierId }?.let { c ->
+            viewModelScope.launch { cloudSync.upsertCourier(c, syncAccessToken = false) }
+        }
     }
 
     fun updateCourier(courier: CourierDriver) {
+        val previous = _uiState.value.couriers.find { it.id == courier.id }
         val updated = _uiState.value.couriers.map {
             if (it.id == courier.id) courier else it
         }
@@ -325,9 +477,21 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 selectedCourier = updatedSelected
             )
         }
+        val tokenChanged = previous == null ||
+            previous.accessToken != courier.accessToken ||
+            previous.tokenActive != courier.tokenActive ||
+            previous.name != courier.name
+        viewModelScope.launch {
+            cloudSync.upsertCourier(
+                courier = courier,
+                previousToken = previous?.accessToken,
+                syncAccessToken = tokenChanged
+            )
+        }
     }
 
     fun deleteCourier(courierId: String) {
+        val target = _uiState.value.couriers.find { it.id == courierId }
         val updated = _uiState.value.couriers.filterNot { it.id == courierId }
         repository.saveCouriers(updated)
         _uiState.update { state ->
@@ -340,6 +504,201 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 couriers = updated,
                 selectedCourier = updatedSelected
             )
+        }
+        if (target != null) {
+            viewModelScope.launch { cloudSync.deleteCourier(target) }
+        }
+    }
+
+    fun regenerateCourierToken(courierId: String) {
+        val existingTokens = (_uiState.value.couriers.map { it.accessToken } +
+            _uiState.value.staffMembers.map { it.accessToken }).toSet()
+        val current = _uiState.value.couriers.find { it.id == courierId } ?: return
+        val newToken = generateRandomAccessToken(existingTokens)
+        val updatedCourier = current.copy(accessToken = newToken, tokenActive = true)
+        updateCourier(updatedCourier)
+    }
+
+    fun toggleCourierTokenActive(courierId: String) {
+        val current = _uiState.value.couriers.find { it.id == courierId } ?: return
+        updateCourier(current.copy(tokenActive = !current.tokenActive))
+    }
+
+    fun addStaffMember(name: String, role: UserRole) {
+        val cleanName = name.trim().ifBlank { return }
+        val existingTokens = (_uiState.value.couriers.map { it.accessToken } +
+            _uiState.value.staffMembers.map { it.accessToken }).toSet()
+        val member = StaffMember(
+            id = "staff_${UUID.randomUUID().toString().take(8)}",
+            name = cleanName,
+            role = if (role == UserRole.COURIER) UserRole.DISPATCHER else role,
+            accessToken = generateRandomAccessToken(existingTokens),
+            active = true
+        )
+        val updated = _uiState.value.staffMembers + member
+        repository.saveStaffMembers(updated)
+        _uiState.update { it.copy(staffMembers = updated) }
+        viewModelScope.launch { cloudSync.upsertStaff(member) }
+    }
+
+    fun regenerateStaffToken(staffId: String) {
+        val current = _uiState.value.staffMembers.find { it.id == staffId } ?: return
+        val existingTokens = (_uiState.value.couriers.map { it.accessToken } +
+            _uiState.value.staffMembers.map { it.accessToken }).toSet()
+        val updatedMember = current.copy(accessToken = generateRandomAccessToken(existingTokens), active = true)
+        val updated = _uiState.value.staffMembers.map { if (it.id == staffId) updatedMember else it }
+        repository.saveStaffMembers(updated)
+        _uiState.update { it.copy(staffMembers = updated) }
+        viewModelScope.launch { cloudSync.upsertStaff(updatedMember, previousToken = current.accessToken) }
+    }
+
+    fun toggleStaffActive(staffId: String) {
+        val current = _uiState.value.staffMembers.find { it.id == staffId } ?: return
+        if (current.accessToken == _uiState.value.activeSession?.accessToken) return
+        val updatedMember = current.copy(active = !current.active)
+        val updated = _uiState.value.staffMembers.map { if (it.id == staffId) updatedMember else it }
+        repository.saveStaffMembers(updated)
+        _uiState.update { it.copy(staffMembers = updated) }
+        viewModelScope.launch { cloudSync.upsertStaff(updatedMember) }
+    }
+
+    fun deleteStaffMember(staffId: String) {
+        val current = _uiState.value.staffMembers.find { it.id == staffId } ?: return
+        if (current.accessToken == _uiState.value.activeSession?.accessToken) return
+        val updated = _uiState.value.staffMembers.filterNot { it.id == staffId }
+        repository.saveStaffMembers(updated)
+        _uiState.update { it.copy(staffMembers = updated) }
+        viewModelScope.launch { cloudSync.deleteStaff(current) }
+    }
+
+    fun enablePaymentBlocksMode() {
+        _uiState.update { state ->
+            val deliveryFee = state.quoteBreakdown?.effectiveTotal ?: 0.0
+            val grandTotal = (state.productAmount + deliveryFee).coerceAtLeast(0.0)
+            val initialLines = if (state.paymentLines.isNotEmpty()) {
+                state.paymentLines
+            } else {
+                buildInitialPaymentLinesFromState(state, grandTotal)
+            }
+            state.copy(
+                usePaymentBlocks = true,
+                paymentLines = initialLines
+            )
+        }
+    }
+
+    fun disablePaymentBlocksMode() {
+        _uiState.update { it.copy(usePaymentBlocks = false, paymentLines = emptyList()) }
+    }
+
+    fun addPaymentLine(prefillRemaining: Boolean = true) {
+        _uiState.update { state ->
+            val deliveryFee = state.quoteBreakdown?.effectiveTotal ?: 0.0
+            val summary = calculatePaymentLinesSummary(
+                lines = state.paymentLines,
+                productAmount = state.productAmount,
+                deliveryFee = deliveryFee,
+                baseCurrencySymbol = state.config.currencySymbol,
+                exchangeRate = state.config.usdExchangeRate
+            )
+            val initialAmount = if (prefillRemaining && summary.remainingBase > 0.009) {
+                summary.remainingBase
+            } else {
+                0.0
+            }
+            val newLine = PaymentLine(
+                id = UUID.randomUUID().toString(),
+                method = PaymentLineMethod.CASH,
+                currency = if (state.config.currencySymbol.trim() == "$") LineCurrency.USD else LineCurrency.NIO,
+                amountInLineCurrency = initialAmount,
+                bank = state.selectedTransferBank,
+                changeProvider = ChangeProvider.STORE
+            )
+            state.copy(
+                usePaymentBlocks = true,
+                paymentLines = state.paymentLines + newLine
+            )
+        }
+    }
+
+    fun updatePaymentLine(updatedLine: PaymentLine) {
+        _uiState.update { state ->
+            state.copy(
+                paymentLines = state.paymentLines.map { if (it.id == updatedLine.id) updatedLine else it }
+            )
+        }
+    }
+
+    fun removePaymentLine(lineId: String) {
+        _uiState.update { state ->
+            val next = state.paymentLines.filterNot { it.id == lineId }
+            state.copy(
+                paymentLines = next,
+                usePaymentBlocks = next.isNotEmpty()
+            )
+        }
+    }
+
+    private fun buildInitialPaymentLinesFromState(state: DeliveryUiState, grandTotal: Double): List<PaymentLine> {
+        val baseLineCurrency = if (state.config.currencySymbol.trim() == "$") LineCurrency.USD else LineCurrency.NIO
+        return when (state.selectedPaymentMethod) {
+            PaymentMethodType.TRANSFER -> listOf(
+                PaymentLine(
+                    method = PaymentLineMethod.TRANSFER,
+                    currency = baseLineCurrency,
+                    amountInLineCurrency = grandTotal,
+                    bank = state.selectedTransferBank,
+                    isPendingOnDelivery = state.isPaymentPendingOnDelivery
+                )
+            )
+            PaymentMethodType.POS -> listOf(
+                PaymentLine(
+                    method = PaymentLineMethod.POS,
+                    currency = baseLineCurrency,
+                    amountInLineCurrency = grandTotal,
+                    isPendingOnDelivery = state.isPaymentPendingOnDelivery
+                )
+            )
+            PaymentMethodType.MIXED -> {
+                val transferAmt = state.partialTransferAmount.coerceIn(0.0, grandTotal)
+                val cashAmt = (grandTotal - transferAmt).coerceAtLeast(0.0)
+                val lines = mutableListOf<PaymentLine>()
+                if (transferAmt > 0.009) {
+                    lines.add(
+                        PaymentLine(
+                            method = PaymentLineMethod.TRANSFER,
+                            currency = baseLineCurrency,
+                            amountInLineCurrency = transferAmt,
+                            bank = state.selectedTransferBank,
+                            isPendingOnDelivery = state.isPaymentPendingOnDelivery
+                        )
+                    )
+                }
+                if (cashAmt > 0.009 || lines.isEmpty()) {
+                    lines.add(
+                        PaymentLine(
+                            method = PaymentLineMethod.CASH,
+                            currency = baseLineCurrency,
+                            amountInLineCurrency = cashAmt,
+                            changeProvider = state.changeProvider
+                        )
+                    )
+                }
+                lines
+            }
+            PaymentMethodType.CASH -> {
+                listOf(
+                    PaymentLine(
+                        method = PaymentLineMethod.CASH,
+                        currency = if (state.cashPaidCurrency == CashPaymentCurrency.USD) LineCurrency.USD else baseLineCurrency,
+                        amountInLineCurrency = if (state.cashPaidCurrency == CashPaymentCurrency.USD && state.config.usdExchangeRate > 0.0 && baseLineCurrency == LineCurrency.NIO) {
+                            kotlin.math.round((grandTotal / state.config.usdExchangeRate) * 100.0) / 100.0
+                        } else grandTotal,
+                        cashTenderedInLineCurrency = if (state.cashPaidCurrency == CashPaymentCurrency.USD) state.cashPaidUsdAmount else state.cashPaidAmount,
+                        changeProvider = state.changeProvider
+                    )
+                )
+            }
         }
     }
 
@@ -607,6 +966,9 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             cleanName.take(2).uppercase(Locale.getDefault())
         }
 
+        val existingTokens = (_uiState.value.couriers.map { it.accessToken } +
+            _uiState.value.staffMembers.map { it.accessToken }).toSet()
+
         val newCourier = CourierDriver(
             id = UUID.randomUUID().toString(),
             name = cleanName,
@@ -622,7 +984,9 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             status = CourierStatus.AVAILABLE,
             statusDetail = "Disponible en tienda matriz",
             includeNameInCustomerMessage = includeNameInMsg,
-            includePhoneInCustomerMessage = includePhoneInMsg
+            includePhoneInCustomerMessage = includePhoneInMsg,
+            accessToken = generateRandomAccessToken(existingTokens),
+            tokenActive = true
         )
 
         val updated = listOf(newCourier) + _uiState.value.couriers
@@ -634,6 +998,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 statusBannerMessage = null
             )
         }
+        viewModelScope.launch { cloudSync.upsertCourier(newCourier) }
     }
 
     fun addSpecialZone(
@@ -661,6 +1026,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val updated = _uiState.value.zones + newZone
         repository.saveZones(updated)
         _uiState.update { it.copy(zones = updated).recalculateQuote() }
+        syncConfigToCloud()
     }
 
     fun updateSpecialZone(updatedZone: SpecialZoneRule) {
@@ -682,6 +1048,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 suggestedZone = nextSuggested
             ).recalculateQuote()
         }
+        syncConfigToCloud()
     }
 
     fun deleteSpecialZone(id: String) {
@@ -697,6 +1064,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 showZoneConfirmDialog = if (nextSuggested == null) false else state.showZoneConfirmDialog
             ).recalculateQuote()
         }
+        syncConfigToCloud()
     }
 
     fun processAndFreezeLocationInput(rawText: String, fromExternalIntent: Boolean = false) {
@@ -848,6 +1216,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 statusBannerMessage = null
             ).recalculateQuote()
         }
+        syncConfigToCloud()
     }
 
     fun saveCurrentQuoteToHistory(): Boolean {
@@ -859,20 +1228,35 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val productAmt = state.productAmount
         val totalAmount = productAmt + deliveryFee
 
+        val useBlocks = state.usePaymentBlocks && state.paymentLines.isNotEmpty()
+        val blocksSummary = if (useBlocks) {
+            calculatePaymentLinesSummary(
+                lines = state.paymentLines,
+                productAmount = productAmt,
+                deliveryFee = deliveryFee,
+                baseCurrencySymbol = state.config.currencySymbol,
+                exchangeRate = state.config.usdExchangeRate
+            )
+        } else null
+
+        val effectiveMethod = blocksSummary?.derivedPaymentMethod ?: state.selectedPaymentMethod
+        val effectiveBank = blocksSummary?.primaryBank ?: state.selectedTransferBank
+        val effectivePendingOnDelivery = blocksSummary?.hasPendingOnDelivery ?: state.isPaymentPendingOnDelivery
+
         val baseMixedSettlement = calculateMixedPaymentSettlement(
             productAmount = productAmt,
             deliveryFee = deliveryFee,
-            partialTransferAmount = state.partialTransferAmount
+            partialTransferAmount = blocksSummary?.let { it.totalTransferBase + it.totalPosBase } ?: state.partialTransferAmount
         )
 
-        val cashToCollectForChange = when (state.selectedPaymentMethod) {
+        val cashToCollectForChange = when (effectiveMethod) {
             PaymentMethodType.CASH -> totalAmount
             PaymentMethodType.MIXED -> baseMixedSettlement.cashToCollect
             else -> 0.0
         }
 
         val hasCashSpec = state.cashPaidAmount > 0.009 || state.cashPaidNioAmount > 0.009 || state.cashPaidUsdAmount > 0.009
-        val changeDetails = if ((state.selectedPaymentMethod == PaymentMethodType.CASH || state.selectedPaymentMethod == PaymentMethodType.MIXED) && hasCashSpec) {
+        val changeDetails = if (!useBlocks && (effectiveMethod == PaymentMethodType.CASH || effectiveMethod == PaymentMethodType.MIXED) && hasCashSpec) {
             calculateCashChange(
                 cashToCollectInBase = cashToCollectForChange,
                 paidAmount = state.cashPaidAmount,
@@ -888,39 +1272,58 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val mixedSettlement = calculateMixedPaymentSettlement(
             productAmount = productAmt,
             deliveryFee = deliveryFee,
-            partialTransferAmount = state.partialTransferAmount,
-            storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0
+            partialTransferAmount = blocksSummary?.let { it.totalTransferBase + it.totalPosBase } ?: state.partialTransferAmount,
+            storeChangeAdvance = blocksSummary?.totalStoreChangeAdvanceBase ?: changeDetails?.storeChangeAdvanceInBase ?: 0.0
         )
 
-        val settlementNote = RoutingAndFareCalculator.buildDriverSettlementNote(
-            paymentMethod = state.selectedPaymentMethod,
-            transferBank = state.selectedTransferBank,
-            productAmount = productAmt,
-            deliveryFee = deliveryFee,
-            currencySymbol = state.config.currencySymbol,
-            isPaymentPendingOnDelivery = state.isPaymentPendingOnDelivery,
-            partialTransferAmount = state.partialTransferAmount,
-            cashPaidAmount = state.cashPaidAmount,
-            cashPaidCurrency = state.cashPaidCurrency,
-            usdExchangeRate = state.config.usdExchangeRate,
-            changeProvider = state.changeProvider,
-            cashPaidNioAmount = state.cashPaidNioAmount,
-            cashPaidUsdAmount = state.cashPaidUsdAmount
-        )
+        val settlementNote = if (blocksSummary != null) {
+            buildString {
+                append("Bloques: ${blocksSummary.formatHumanSummary(state.config.currencySymbol)}. ")
+                if (blocksSummary.storeCashOwedByDriver > 0.009) {
+                    append("Entrega a tienda: ${RoutingAndFareCalculator.formatMoney(blocksSummary.storeCashOwedByDriver, state.config.currencySymbol)}. ")
+                }
+                if (blocksSummary.driverCashRetained > 0.009) {
+                    append("Retiene envío: ${RoutingAndFareCalculator.formatMoney(blocksSummary.driverCashRetained, state.config.currencySymbol)}. ")
+                }
+                if (blocksSummary.driverPendingFromStore > 0.009) {
+                    append("Tienda le debe: ${RoutingAndFareCalculator.formatMoney(blocksSummary.driverPendingFromStore, state.config.currencySymbol)}.")
+                }
+            }.trim()
+        } else {
+            RoutingAndFareCalculator.buildDriverSettlementNote(
+                paymentMethod = state.selectedPaymentMethod,
+                transferBank = state.selectedTransferBank,
+                productAmount = productAmt,
+                deliveryFee = deliveryFee,
+                currencySymbol = state.config.currencySymbol,
+                isPaymentPendingOnDelivery = state.isPaymentPendingOnDelivery,
+                partialTransferAmount = state.partialTransferAmount,
+                cashPaidAmount = state.cashPaidAmount,
+                cashPaidCurrency = state.cashPaidCurrency,
+                usdExchangeRate = state.config.usdExchangeRate,
+                changeProvider = state.changeProvider,
+                cashPaidNioAmount = state.cashPaidNioAmount,
+                cashPaidUsdAmount = state.cashPaidUsdAmount
+            )
+        }
 
         val surchargesList = mutableListOf<String>()
         if (productAmt > 0) surchargesList.add("Mercadería: ${state.config.currencySymbol}${productAmt.toInt()}")
-        if (state.selectedPaymentMethod == PaymentMethodType.MIXED) {
-            surchargesList.add("Abono Transf: ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} / Efectivo: ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}")
-        }
-        if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
-            surchargesList.add(
-                "Efectivo: ${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")}"
-            )
-        }
-        if (changeDetails != null && changeDetails.hasChangeDue) {
-            val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
-            surchargesList.add("Cambio: ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)")
+        if (blocksSummary != null) {
+            surchargesList.add("Pagos: ${blocksSummary.formatHumanSummary(state.config.currencySymbol)}")
+        } else {
+            if (state.selectedPaymentMethod == PaymentMethodType.MIXED) {
+                surchargesList.add("Abono Transf: ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} / Efectivo: ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}")
+            }
+            if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
+                surchargesList.add(
+                    "Efectivo: ${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")}"
+                )
+            }
+            if (changeDetails != null && changeDetails.hasChangeDue) {
+                val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
+                surchargesList.add("Cambio: ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)")
+            }
         }
         if (quote.offHoursApplied) surchargesList.add("Recargo nocturno")
         if (quote.holidayApplied) surchargesList.add("Día festivo")
@@ -940,17 +1343,29 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val dateIsoFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val timeFormat = SimpleDateFormat("hh:mm a", Locale.US)
 
-        val isAutoPaidInCash = when (state.selectedPaymentMethod) {
-            PaymentMethodType.CASH -> true
-            PaymentMethodType.MIXED -> mixedSettlement.isDriverFullyPaidByCash
-            PaymentMethodType.TRANSFER, PaymentMethodType.POS -> false
+        val isAutoPaidInCash = if (blocksSummary != null) {
+            blocksSummary.isDriverFullyPaidByCash
+        } else {
+            when (state.selectedPaymentMethod) {
+                PaymentMethodType.CASH -> true
+                PaymentMethodType.MIXED -> mixedSettlement.isDriverFullyPaidByCash
+                PaymentMethodType.TRANSFER, PaymentMethodType.POS -> false
+            }
         }
 
-        val autoPaidLabel = when (state.selectedPaymentMethod) {
-            PaymentMethodType.CASH -> "Auto-descontado en efectivo"
-            PaymentMethodType.MIXED -> if (mixedSettlement.isDriverFullyPaidByCash) "Auto-descontado en efectivo (Pago Mixto)" else ""
-            PaymentMethodType.TRANSFER, PaymentMethodType.POS -> ""
+        val autoPaidLabel = if (blocksSummary != null) {
+            if (blocksSummary.isDriverFullyPaidByCash) "Auto-descontado en efectivo" else ""
+        } else {
+            when (state.selectedPaymentMethod) {
+                PaymentMethodType.CASH -> "Auto-descontado en efectivo"
+                PaymentMethodType.MIXED -> if (mixedSettlement.isDriverFullyPaidByCash) "Auto-descontado en efectivo (Pago Mixto)" else ""
+                PaymentMethodType.TRANSFER, PaymentMethodType.POS -> ""
+            }
         }
+
+        val creatorId = state.activeSession?.userId ?: "local_admin"
+        val creatorName = state.activeSession?.displayName ?: "Tienda"
+        val nowMillis = System.currentTimeMillis()
 
         val record = SavedQuoteRecord(
             id = UUID.randomUUID().toString(),
@@ -961,33 +1376,38 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             orderComments = state.orderComments,
             approximateDeliveryTime = state.approximateDeliveryTime,
             receiptPhotoUri = state.receiptPhotoUri,
+            courierId = courier?.id ?: "",
             courierName = courier?.name ?: "Walter",
             courierInitials = courier?.initials ?: "W",
             courierPhone = courier?.phone ?: "",
-            paymentMethod = state.selectedPaymentMethod,
-            transferBank = state.selectedTransferBank.displayName,
-            paymentDetail = when (state.selectedPaymentMethod) {
-                PaymentMethodType.CASH -> {
-                    val base = "Cobro Efectivo: ${RoutingAndFareCalculator.formatMoney(totalAmount, state.config.currencySymbol)}"
-                    val splitTag = if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
-                        " (${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")})"
-                    } else ""
-                    if (changeDetails != null && changeDetails.hasChangeDue) {
-                        val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
-                        "$base$splitTag · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
-                    } else "$base$splitTag"
-                }
-                PaymentMethodType.TRANSFER -> "Transf. ${state.selectedTransferBank.displayName} (${state.config.currencySymbol} ${totalAmount.toInt()})"
-                PaymentMethodType.POS -> "POS Tarjeta (${state.config.currencySymbol} ${totalAmount.toInt()})"
-                PaymentMethodType.MIXED -> {
-                    val base = "Transf. ${state.selectedTransferBank.displayName} ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} + Efectivo ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}"
-                    val splitTag = if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
-                        " (${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")})"
-                    } else ""
-                    if (changeDetails != null && changeDetails.hasChangeDue) {
-                        val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
-                        "$base$splitTag · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
-                    } else "$base$splitTag"
+            paymentMethod = effectiveMethod,
+            transferBank = effectiveBank.displayName,
+            paymentDetail = if (blocksSummary != null) {
+                blocksSummary.formatHumanSummary(state.config.currencySymbol)
+            } else {
+                when (state.selectedPaymentMethod) {
+                    PaymentMethodType.CASH -> {
+                        val base = "Cobro Efectivo: ${RoutingAndFareCalculator.formatMoney(totalAmount, state.config.currencySymbol)}"
+                        val splitTag = if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
+                            " (${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")})"
+                        } else ""
+                        if (changeDetails != null && changeDetails.hasChangeDue) {
+                            val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
+                            "$base$splitTag · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
+                        } else "$base$splitTag"
+                    }
+                    PaymentMethodType.TRANSFER -> "Transf. ${state.selectedTransferBank.displayName} (${state.config.currencySymbol} ${totalAmount.toInt()})"
+                    PaymentMethodType.POS -> "POS Tarjeta (${state.config.currencySymbol} ${totalAmount.toInt()})"
+                    PaymentMethodType.MIXED -> {
+                        val base = "Transf. ${state.selectedTransferBank.displayName} ${state.config.currencySymbol}${mixedSettlement.transferAmount.toInt()} + Efectivo ${state.config.currencySymbol}${mixedSettlement.cashToCollect.toInt()}"
+                        val splitTag = if (changeDetails != null && changeDetails.isMixedCurrencyPayment) {
+                            " (${RoutingAndFareCalculator.formatMoney(changeDetails.paidUsdAmount, "$")} + ${RoutingAndFareCalculator.formatMoney(changeDetails.paidNioAmount, "C$")})"
+                        } else ""
+                        if (changeDetails != null && changeDetails.hasChangeDue) {
+                            val tag = if (changeDetails.effectiveChangeProvider == ChangeProvider.STORE) "Tienda" else "Motorizado"
+                            "$base$splitTag · Cambio ${RoutingAndFareCalculator.formatMoney(changeDetails.changeDueInBase, state.config.currencySymbol)} ($tag)"
+                        } else "$base$splitTag"
+                    }
                 }
             },
             receiptId = "#${state.currentReceiptCode}",
@@ -1007,17 +1427,27 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             driverSettlementNote = settlementNote,
             isDriverPaid = isAutoPaidInCash,
             driverPaidAt = autoPaidLabel,
-            isPaymentPendingOnDelivery = state.isPaymentPendingOnDelivery,
-            partialTransferAmount = if (state.selectedPaymentMethod == PaymentMethodType.MIXED) mixedSettlement.transferAmount else 0.0,
-            partialCashAmount = if (state.selectedPaymentMethod == PaymentMethodType.MIXED) mixedSettlement.cashToCollect else 0.0,
+            isPaymentPendingOnDelivery = effectivePendingOnDelivery,
+            partialTransferAmount = if (blocksSummary != null) {
+                blocksSummary.totalTransferBase + blocksSummary.totalPosBase
+            } else if (state.selectedPaymentMethod == PaymentMethodType.MIXED) {
+                mixedSettlement.transferAmount
+            } else 0.0,
+            partialCashAmount = blocksSummary?.totalCashToCollectBase
+                ?: if (state.selectedPaymentMethod == PaymentMethodType.MIXED) mixedSettlement.cashToCollect else 0.0,
             cashPaidAmount = changeDetails?.paidAmount ?: 0.0,
-            cashPaidCurrency = state.cashPaidCurrency,
+            cashPaidCurrency = blocksSummary?.derivedCashCurrency ?: state.cashPaidCurrency,
             exchangeRateUsed = state.config.usdExchangeRate,
             changeProvider = changeDetails?.effectiveChangeProvider ?: ChangeProvider.NONE,
-            changeAmount = changeDetails?.changeDueInBase ?: 0.0,
-            storeChangeAdvance = changeDetails?.storeChangeAdvanceInBase ?: 0.0,
-            cashPaidNioAmount = changeDetails?.paidNioAmount ?: 0.0,
-            cashPaidUsdAmount = changeDetails?.paidUsdAmount ?: 0.0
+            changeAmount = blocksSummary?.totalChangeDueBase ?: changeDetails?.changeDueInBase ?: 0.0,
+            storeChangeAdvance = blocksSummary?.totalStoreChangeAdvanceBase ?: changeDetails?.storeChangeAdvanceInBase ?: 0.0,
+            cashPaidNioAmount = blocksSummary?.totalCashNioHeld ?: changeDetails?.paidNioAmount ?: 0.0,
+            cashPaidUsdAmount = blocksSummary?.totalCashUsdHeld ?: changeDetails?.paidUsdAmount ?: 0.0,
+            paymentLines = if (useBlocks) state.paymentLines else emptyList(),
+            createdByUserId = creatorId,
+            createdByName = creatorName,
+            updatedByName = creatorName,
+            updatedAtMillis = nowMillis
         )
 
         val updatedHistory = listOf(record) + state.history
@@ -1029,26 +1459,49 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 isCurrentQuoteSaved = true
             )
         }
+        viewModelScope.launch { cloudSync.upsertOrder(record) }
         return true
     }
 
     fun updateOrderStatus(recordId: String, newStatus: OrderStatus) {
+        val timeFormat = SimpleDateFormat("hh:mm a", Locale.US)
+        val deliveredTime = if (newStatus == OrderStatus.ENTREGADO) timeFormat.format(Date()) else ""
+        val actor = _uiState.value.activeSession?.displayName ?: "Tienda"
+        val nowMillis = System.currentTimeMillis()
         val updated = _uiState.value.history.map {
-            if (it.id == recordId) it.copy(orderStatus = newStatus) else it
+            if (it.id == recordId) {
+                it.copy(
+                    orderStatus = newStatus,
+                    deliveredAt = if (newStatus == OrderStatus.ENTREGADO) deliveredTime else "",
+                    updatedByName = actor,
+                    updatedAtMillis = nowMillis
+                )
+            } else it
         }
         repository.saveHistory(updated)
         _uiState.update { it.copy(history = updated) }
+        viewModelScope.launch {
+            cloudSync.updateOrderStatus(recordId, newStatus, actor, deliveredTime)
+        }
     }
 
     fun toggleDriverPaymentStatus(recordId: String) {
         val timeFormat = SimpleDateFormat("yyyy-MM-dd hh:mm a", Locale.US)
         val nowIso = timeFormat.format(Date())
+        val actor = _uiState.value.activeSession?.displayName ?: "Tienda"
+        val nowMillis = System.currentTimeMillis()
+        var targetPaid = false
+        var targetPaidAt = ""
         val updated = _uiState.value.history.map { record ->
             if (record.id == recordId) {
                 val nowPaid = !record.isDriverPaid
+                targetPaid = nowPaid
+                targetPaidAt = if (nowPaid) nowIso else ""
                 record.copy(
                     isDriverPaid = nowPaid,
-                    driverPaidAt = if (nowPaid) nowIso else ""
+                    driverPaidAt = targetPaidAt,
+                    updatedByName = actor,
+                    updatedAtMillis = nowMillis
                 )
             } else {
                 record
@@ -1056,6 +1509,40 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         }
         repository.saveHistory(updated)
         _uiState.update { it.copy(history = updated) }
+        viewModelScope.launch {
+            cloudSync.toggleDriverPaid(recordId, targetPaid, targetPaidAt, actor)
+        }
+    }
+
+    fun addStoreCommentToOrder(recordId: String, message: String) {
+        val clean = message.trim()
+        if (clean.isBlank()) return
+        val session = _uiState.value.activeSession
+        val authorName = session?.displayName ?: "Tienda"
+        val authorRole = session?.role?.label ?: "Tienda"
+        val timeFormat = SimpleDateFormat("hh:mm a", Locale.US)
+        val comment = OrderComment(
+            id = UUID.randomUUID().toString(),
+            authorName = authorName,
+            authorRole = authorRole,
+            message = clean,
+            timestamp = timeFormat.format(Date()),
+            createdAtMillis = System.currentTimeMillis()
+        )
+        val updated = _uiState.value.history.map { rec ->
+            if (rec.id == recordId) {
+                rec.copy(
+                    driverComments = rec.driverComments + comment,
+                    updatedByName = authorName,
+                    updatedAtMillis = comment.createdAtMillis
+                )
+            } else rec
+        }
+        repository.saveHistory(updated)
+        _uiState.update { it.copy(history = updated) }
+        viewModelScope.launch {
+            cloudSync.addOrderComment(recordId, comment, authorName)
+        }
     }
 
     fun loadRecordFromHistory(record: SavedQuoteRecord) {
@@ -1068,7 +1555,10 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
             sourceType = LocationSourceType.WHATSAPP_SHARE
         )
         _uiState.update { state ->
-            val restoredCourier = state.couriers.find { it.name.equals(record.courierName, ignoreCase = true) } ?: state.selectedCourier
+            val restoredCourier = state.couriers.find {
+                (record.courierId.isNotBlank() && it.id == record.courierId) ||
+                    it.name.equals(record.courierName, ignoreCase = true)
+            } ?: state.selectedCourier
             val restoredBank = TransferBankType.entries.find { it.displayName.equals(record.transferBank, ignoreCase = true) } ?: TransferBankType.BAC
             state.copy(
                 customerNote = record.customerNote,
@@ -1094,7 +1584,9 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
                 selectedCourier = restoredCourier,
                 isPaymentPendingOnDelivery = record.isPaymentPendingOnDelivery,
                 inputLinkOrText = restoredDest.coordinate.toStaticGoogleMapsUrl(),
-                isCurrentQuoteSaved = true
+                isCurrentQuoteSaved = true,
+                usePaymentBlocks = record.paymentLines.isNotEmpty(),
+                paymentLines = record.paymentLines
             )
         }
         viewModelScope.launch {
@@ -1109,6 +1601,7 @@ class DeliveryViewModel(application: Application) : AndroidViewModel(application
         val updated = _uiState.value.history.filterNot { it.id == id }
         repository.saveHistory(updated)
         _uiState.update { it.copy(history = updated) }
+        viewModelScope.launch { cloudSync.deleteOrder(id) }
     }
 
     fun clearAllHistory() {

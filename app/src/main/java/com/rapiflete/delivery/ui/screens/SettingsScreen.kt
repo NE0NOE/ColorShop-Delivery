@@ -1,5 +1,8 @@
 package com.rapiflete.delivery.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.app.TimePickerDialog
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -42,15 +45,21 @@ import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -107,6 +116,7 @@ import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
+import com.rapiflete.delivery.model.ActiveSession
 import com.rapiflete.delivery.model.CatalogProductPreset
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.DEFAULT_CUSTOMER_MESSAGE_TEMPLATE
@@ -120,9 +130,11 @@ import com.rapiflete.delivery.model.QuoteBreakdown
 import com.rapiflete.delivery.model.RoundingMode
 import com.rapiflete.delivery.model.ShareOutputFormat
 import com.rapiflete.delivery.model.SpecialZoneRule
+import com.rapiflete.delivery.model.StaffMember
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.SurchargeType
 import com.rapiflete.delivery.model.TransferBankType
+import com.rapiflete.delivery.model.UserRole
 import com.rapiflete.delivery.model.defaultCatalogProducts
 import com.rapiflete.delivery.ui.components.ColorShopTopBar
 import com.rapiflete.delivery.ui.theme.ColorShopDeepPlum
@@ -156,7 +168,15 @@ fun SettingsScreen(
     onUpdateCatalogProduct: (CatalogProductPreset) -> Unit = {},
     onDeleteCatalogProduct: (String) -> Unit = {},
     onResetCatalogProducts: () -> Unit = {},
-    onApplyManualSurchargeAmount: (Double) -> Unit = {}
+    onApplyManualSurchargeAmount: (Double) -> Unit = {},
+    activeSession: ActiveSession? = null,
+    staffMembers: List<StaffMember> = emptyList(),
+    isCloudConnected: Boolean = false,
+    onLogout: () -> Unit = {},
+    onAddStaffMember: (String, UserRole) -> Unit = { _, _ -> },
+    onRegenerateStaffToken: (String) -> Unit = {},
+    onToggleStaffActive: (String) -> Unit = {},
+    onDeleteStaffMember: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
@@ -356,6 +376,235 @@ fun SettingsScreen(
                     fontWeight = FontWeight.Medium,
                     color = ColorShopMutedPlum
                 )
+            }
+
+            var isTeamCloudExpanded by remember { mutableStateOf(false) }
+            var newStaffName by remember { mutableStateOf("") }
+            var newStaffRole by remember { mutableStateOf(UserRole.DISPATCHER) }
+
+            // SECCIÓN 0: Equipo de Tienda y Nube (Firebase)
+            Surface(
+                color = Color.White,
+                shape = RoundedCornerShape(22.dp),
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, ColorShopSurfaceHigh, RoundedCornerShape(22.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { isTeamCloudExpanded = !isTeamCloudExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isCloudConnected) Color(0xFFE8F5E9) else Color(0xFFFFF8E1)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isCloudConnected) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                                    contentDescription = null,
+                                    tint = if (isCloudConnected) Color(0xFF2E7D32) else Color(0xFFE65100),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = "Equipo de Tienda y Nube",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = ColorShopDeepPlum
+                                )
+                                Text(
+                                    text = if (isCloudConnected) {
+                                        "🟢 Firebase en tiempo real · ${activeSession?.displayName ?: "Tienda"}"
+                                    } else {
+                                        "🟡 Modo local · ${activeSession?.displayName ?: "Tienda"}"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = ColorShopMutedPlum
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = if (isTeamCloudExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = ColorShopPrimary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Sesión: ${activeSession?.displayName ?: "Local"} (${activeSession?.role?.label ?: "Tienda"})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ColorShopPrimary
+                        )
+                        TextButton(onClick = onLogout) {
+                            Icon(Icons.Default.Logout, contentDescription = null, modifier = Modifier.size(15.dp), tint = Color(0xFFD32F2F))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Cambiar usuario", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFFD32F2F))
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isTeamCloudExpanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            HorizontalDivider(color = ColorShopSurfaceHigh)
+                            Text(
+                                text = "Códigos de acceso para celulares de tienda (2–3 dispositivos):",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ColorShopMutedPlum
+                            )
+
+                            staffMembers.forEach { member ->
+                                val isCurrentUser = member.accessToken == activeSession?.accessToken
+                                Surface(
+                                    color = if (member.active) ColorShopSurfaceLow.copy(alpha = 0.65f) else Color(0xFFFFEBEE),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "${member.name} · ${member.role.label}",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = ColorShopDeepPlum
+                                                )
+                                                Text(
+                                                    text = "🔑 Token: ${member.accessToken}" + if (isCurrentUser) " (Tú)" else "",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = ColorShopPrimary
+                                                )
+                                            }
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                IconButton(
+                                                    onClick = {
+                                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                        cb.setPrimaryClip(ClipData.newPlainText("Token Tienda", member.accessToken))
+                                                        Toast.makeText(context, "Código ${member.accessToken} copiado", Toast.LENGTH_SHORT).show()
+                                                    },
+                                                    modifier = Modifier.size(32.dp)
+                                                ) {
+                                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copiar", tint = ColorShopPrimary, modifier = Modifier.size(16.dp))
+                                                }
+                                                if (activeSession?.role == UserRole.ADMIN) {
+                                                    IconButton(
+                                                        onClick = { onRegenerateStaffToken(member.id) },
+                                                        modifier = Modifier.size(32.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.Refresh, contentDescription = "Regenerar", tint = ColorShopDeepPlum, modifier = Modifier.size(16.dp))
+                                                    }
+                                                    if (!isCurrentUser) {
+                                                        Switch(
+                                                            checked = member.active,
+                                                            onCheckedChange = { onToggleStaffActive(member.id) },
+                                                            colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF2E7D32))
+                                                        )
+                                                        IconButton(
+                                                            onClick = { onDeleteStaffMember(member.id) },
+                                                            modifier = Modifier.size(32.dp)
+                                                        ) {
+                                                            Icon(Icons.Default.DeleteOutline, contentDescription = "Eliminar", tint = Color(0xFFD32F2F), modifier = Modifier.size(16.dp))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (activeSession?.role == UserRole.ADMIN) {
+                                HorizontalDivider(color = ColorShopSurfaceHigh)
+                                Text(
+                                    text = "Agregar operador de tienda:",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ColorShopDeepPlum
+                                )
+                                OutlinedTextField(
+                                    value = newStaffName,
+                                    onValueChange = { newStaffName = it },
+                                    label = { Text("Nombre (ej. Ana, María, Caja 2)", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Surface(
+                                        color = if (newStaffRole == UserRole.DISPATCHER) ColorShopPrimary else ColorShopSurfaceLow,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier.clickable { newStaffRole = UserRole.DISPATCHER }
+                                    ) {
+                                        Text(
+                                            text = "Tienda / Despacho",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (newStaffRole == UserRole.DISPATCHER) Color.White else ColorShopDeepPlum,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                    Surface(
+                                        color = if (newStaffRole == UserRole.ADMIN) ColorShopPrimary else ColorShopSurfaceLow,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier.clickable { newStaffRole = UserRole.ADMIN }
+                                    ) {
+                                        Text(
+                                            text = "Administrador",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (newStaffRole == UserRole.ADMIN) Color.White else ColorShopDeepPlum,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        if (newStaffName.isNotBlank()) {
+                                            onAddStaffMember(newStaffName, newStaffRole)
+                                            newStaffName = ""
+                                            Toast.makeText(context, "Operador creado con código automático", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ColorShopPrimary),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Crear Operador y Generar Código", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // SECCIÓN 1: Tarjeta de Gestión de Repartidores (Simplificada)

@@ -1,0 +1,583 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (under /stores/colorshop/)
+    // ===============================================================
+    //
+    // 1. Collection: stores/colorshop/access_tokens/{tokenCode}
+    //    Document ID: tokenCode (string, 4-32 alphanumeric/dash/underscore chars)
+    //    Fields:
+    //      - userId: string (required, 1..100 chars)
+    //      - displayName: string (required, 1..100 chars)
+    //      - role: string (required, 'ADMIN' | 'DISPATCHER' | 'COURIER')
+    //      - courierId: string (required, 0..100 chars; non-empty when role == 'COURIER')
+    //      - active: bool (required)
+    //
+    // 2. Collection: stores/colorshop/sessions/{uid}
+    //    Document ID: Firebase Auth UID (matches request.auth.uid)
+    //    Fields:
+    //      - userId: string (required, 1..100 chars, matches access_tokens/{tokenCode}.userId)
+    //      - displayName: string (required, 1..100 chars, matches access_tokens/{tokenCode}.displayName)
+    //      - role: string (required, matches access_tokens/{tokenCode}.role)
+    //      - courierId: string (required, 0..100 chars, matches access_tokens/{tokenCode}.courierId)
+    //      - tokenCode: string (required, 4..32 chars, references active access_tokens/{tokenCode})
+    //      - active: bool (required, true, matches access_tokens/{tokenCode}.active)
+    //      - linkedAtMillis: int (required, > 0)
+    //
+    // 3. Document: stores/colorshop/config/main
+    //    Fields (38 required store, pricing, schedule, template, zones, catalog fields):
+    //      - storeName, storePlusCode, storeMapsUrl, storeLat, storeLng,
+    //        currencySymbol, usdExchangeRate, minimumFare, includedKmInMinimum,
+    //        costPerExtraKm, defaultCalculationMode, straightLineFactor,
+    //        businessStartHour, businessEndHour, weekdayOpenText, weekdayCloseText,
+    //        saturdayEnabled, saturdayOpenText, saturdayCloseText,
+    //        sundayEnabled, sundayOpenText, sundayCloseText, autoDetectOffHours,
+    //        offHoursSurchargeType, offHoursSurchargeValue, holidaySurchargeType,
+    //        holidaySurchargeValue, rainOrHighDemandSurchargeType,
+    //        rainOrHighDemandSurchargeValue, roundingMode, defaultShareFormat,
+    //        preferentialThreshold, preferentialDiscountPercent,
+    //        preferentialAutoPrompt, customerMessageTemplate,
+    //        driverDispatchTemplate, zones (list <= 50), catalogProducts (list <= 100)
+    //
+    // 4. Collection: stores/colorshop/staff/{staffId}
+    //    Document ID: staffId (matches data.id)
+    //    Fields:
+    //      - id: string (required, immutable, == staffId)
+    //      - name: string (required, 1..100 chars)
+    //      - role: string (required, 'ADMIN' | 'DISPATCHER')
+    //      - accessToken: string (required, 0..32 chars)
+    //      - active: bool (required)
+    //
+    // 5. Collection: stores/colorshop/couriers/{courierId}
+    //    Document ID: courierId (matches data.id)
+    //    Fields (17 required fields):
+    //      - id (immutable, == courierId), name, initials, badgeTag, vehicleType,
+    //        vehicleModel, plate, phone, documentId, shift, rating (0..5),
+    //        status ('AVAILABLE' | 'ON_ROUTE' | 'OFF_DUTY'), statusDetail,
+    //        includeNameInCustomerMessage, includePhoneInCustomerMessage,
+    //        accessToken, tokenActive
+    //
+    // 6. Collection: stores/colorshop/orders/{orderId}
+    //    Document ID: orderId (matches data.id)
+    //    Fields (50 required fields):
+    //      - id (immutable, == orderId), dateIso, timestamp, customerNote,
+    //        customerPhone, orderComments, approximateDeliveryTime, receiptPhotoUri,
+    //        courierId, courierName, courierInitials, courierPhone, paymentMethod,
+    //        transferBank, paymentDetail, receiptId, destinationLat, destinationLng,
+    //        destinationLabel, capturedAtTime, distanceKm, durationMinutes,
+    //        modeLabel, surchargesSummary, productAmount, deliveryFee, totalAmount,
+    //        currencySymbol, orderStatus ('EN_RUTA' | 'ENTREGADO' | 'CANCELADO'),
+    //        driverSettlementNote, isDriverPaid, driverPaidAt,
+    //        isPaymentPendingOnDelivery, partialTransferAmount, partialCashAmount,
+    //        cashPaidAmount, cashPaidCurrency, exchangeRateUsed, changeProvider,
+    //        changeAmount, storeChangeAdvance, cashPaidNioAmount, cashPaidUsdAmount,
+    //        paymentLines (list <= 20), createdByUserId (immutable),
+    //        createdByName (immutable), updatedByName, updatedAtMillis,
+    //        deliveredAt, driverComments (list <= 100)
+    //
+    // ===============================================================
+
+    // Default deny all reads and writes unless explicitly matched below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Common Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidTokenCode(code) {
+      return code is string && code.matches('^[a-zA-Z0-9_-]{4,32}$');
+    }
+
+    function isNonNegativeNumber(val) {
+      return val is number && val >= 0;
+    }
+
+    function isPositiveNumber(val) {
+      return val is number && val > 0;
+    }
+
+    function isValidLat(val) {
+      return val is number && val >= -90 && val <= 90;
+    }
+
+    function isValidLng(val) {
+      return val is number && val >= -180 && val <= 180;
+    }
+
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Session & RBAC Authority Helpers (ColorShop Store)
+    // ===============================================================
+
+    function sessionDocPath() {
+      return /databases/$(database)/documents/stores/colorshop/sessions/$(request.auth.uid);
+    }
+
+    function tokenDocPath(tokenCode) {
+      return /databases/$(database)/documents/stores/colorshop/access_tokens/$(tokenCode);
+    }
+
+    function getSessionData() {
+      return get(sessionDocPath()).data;
+    }
+
+    function tokenMatchesActiveSession(tok, sess) {
+      return tok.active == true &&
+             tok.role == sess.role &&
+             tok.userId == sess.userId &&
+             tok.courierId == sess.courierId;
+    }
+
+    function hasValidSessionAndToken(sess, allowedRoles) {
+      return sess.active == true &&
+             sess.role is string &&
+             sess.role in allowedRoles &&
+             isValidTokenCode(sess.tokenCode) &&
+             exists(tokenDocPath(sess.tokenCode)) &&
+             tokenMatchesActiveSession(get(tokenDocPath(sess.tokenCode)).data, sess);
+    }
+
+    function hasActiveSessionInRoles(allowedRoles) {
+      return isAuthenticated() &&
+             exists(sessionDocPath()) &&
+             hasValidSessionAndToken(getSessionData(), allowedRoles);
+    }
+
+    function isActiveAdmin() {
+      return hasActiveSessionInRoles(['ADMIN']);
+    }
+
+    function isActiveStoreStaff() {
+      return hasActiveSessionInRoles(['ADMIN', 'DISPATCHER']);
+    }
+
+    function isActiveAnyRole() {
+      return hasActiveSessionInRoles(['ADMIN', 'DISPATCHER', 'COURIER']);
+    }
+
+    function isActiveCourier() {
+      return hasActiveSessionInRoles(['COURIER']) &&
+             getSessionData().courierId is string &&
+             getSessionData().courierId.size() > 0;
+    }
+
+    function activeCourierId() {
+      return getSessionData().courierId;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidAccessToken(data, tokenCode) {
+      return isValidTokenCode(tokenCode) &&
+             hasRequiredFields(['userId', 'displayName', 'role', 'courierId', 'active']) &&
+             hasOnlyAllowedFields(['userId', 'displayName', 'role', 'courierId', 'active']) &&
+             validString(data.userId, 1, 100) &&
+             validString(data.displayName, 1, 100) &&
+             data.role is string &&
+             data.role in ['ADMIN', 'DISPATCHER', 'COURIER'] &&
+             validString(data.courierId, 0, 100) &&
+             (data.role != 'COURIER' || data.courierId.size() > 0) &&
+             data.active is bool;
+    }
+
+    function isValidSession(data) {
+      return hasRequiredFields(['userId', 'displayName', 'role', 'courierId', 'tokenCode', 'active', 'linkedAtMillis']) &&
+             hasOnlyAllowedFields(['userId', 'displayName', 'role', 'courierId', 'tokenCode', 'active', 'linkedAtMillis']) &&
+             validString(data.userId, 1, 100) &&
+             validString(data.displayName, 1, 100) &&
+             data.role is string &&
+             data.role in ['ADMIN', 'DISPATCHER', 'COURIER'] &&
+             validString(data.courierId, 0, 100) &&
+             isValidTokenCode(data.tokenCode) &&
+             data.active is bool &&
+             data.active == true &&
+             data.linkedAtMillis is int &&
+             data.linkedAtMillis > 0;
+    }
+
+    function sessionEqualsToken(data, tok) {
+      return tok.active == true &&
+             data.userId == tok.userId &&
+             data.displayName == tok.displayName &&
+             data.role == tok.role &&
+             data.courierId == tok.courierId &&
+             data.active == tok.active;
+    }
+
+    function sessionMatchesActiveToken(data) {
+      return isValidTokenCode(data.tokenCode) &&
+             exists(tokenDocPath(data.tokenCode)) &&
+             sessionEqualsToken(data, get(tokenDocPath(data.tokenCode)).data);
+    }
+
+    function isValidConfigFields() {
+      let allowed = [
+        'storeName', 'storePlusCode', 'storeMapsUrl', 'storeLat', 'storeLng',
+        'currencySymbol', 'usdExchangeRate', 'minimumFare', 'includedKmInMinimum',
+        'costPerExtraKm', 'defaultCalculationMode', 'straightLineFactor',
+        'businessStartHour', 'businessEndHour', 'weekdayOpenText', 'weekdayCloseText',
+        'saturdayEnabled', 'saturdayOpenText', 'saturdayCloseText',
+        'sundayEnabled', 'sundayOpenText', 'sundayCloseText', 'autoDetectOffHours',
+        'offHoursSurchargeType', 'offHoursSurchargeValue',
+        'holidaySurchargeType', 'holidaySurchargeValue',
+        'rainOrHighDemandSurchargeType', 'rainOrHighDemandSurchargeValue',
+        'roundingMode', 'defaultShareFormat', 'preferentialThreshold',
+        'preferentialDiscountPercent', 'preferentialAutoPrompt',
+        'customerMessageTemplate', 'driverDispatchTemplate',
+        'zones', 'catalogProducts'
+      ];
+      return hasRequiredFields(allowed) && hasOnlyAllowedFields(allowed);
+    }
+
+    function isValidConfigStoreAndPricing(data) {
+      return validString(data.storeName, 1, 100) &&
+             validString(data.storePlusCode, 0, 50) &&
+             validString(data.storeMapsUrl, 0, 500) &&
+             isValidLat(data.storeLat) &&
+             isValidLng(data.storeLng) &&
+             validString(data.currencySymbol, 1, 10) &&
+             isPositiveNumber(data.usdExchangeRate) &&
+             isNonNegativeNumber(data.minimumFare) &&
+             isNonNegativeNumber(data.includedKmInMinimum) &&
+             isNonNegativeNumber(data.costPerExtraKm) &&
+             data.defaultCalculationMode in ['OSRM_DRIVING', 'STRAIGHT_LINE_ADJUSTED'] &&
+             isPositiveNumber(data.straightLineFactor);
+    }
+
+    function isValidConfigScheduleAndSurcharges(data) {
+      return data.businessStartHour is int && data.businessStartHour >= 0 && data.businessStartHour <= 23 &&
+             data.businessEndHour is int && data.businessEndHour >= 0 && data.businessEndHour <= 23 &&
+             validString(data.weekdayOpenText, 0, 20) &&
+             validString(data.weekdayCloseText, 0, 20) &&
+             data.saturdayEnabled is bool &&
+             validString(data.saturdayOpenText, 0, 20) &&
+             validString(data.saturdayCloseText, 0, 20) &&
+             data.sundayEnabled is bool &&
+             validString(data.sundayOpenText, 0, 20) &&
+             validString(data.sundayCloseText, 0, 20) &&
+             data.autoDetectOffHours is bool &&
+             data.offHoursSurchargeType in ['FIXED', 'PERCENTAGE'] &&
+             isNonNegativeNumber(data.offHoursSurchargeValue) &&
+             data.holidaySurchargeType in ['FIXED', 'PERCENTAGE'] &&
+             isNonNegativeNumber(data.holidaySurchargeValue) &&
+             data.rainOrHighDemandSurchargeType in ['FIXED', 'PERCENTAGE'] &&
+             isNonNegativeNumber(data.rainOrHighDemandSurchargeValue);
+    }
+
+    function isValidConfigTemplatesAndLists(data) {
+      return data.roundingMode in ['NONE', 'MULTIPLE_5', 'MULTIPLE_10'] &&
+             data.defaultShareFormat in ['WHATSAPP_TEXT', 'IMAGE_RECEIPT'] &&
+             isNonNegativeNumber(data.preferentialThreshold) &&
+             data.preferentialDiscountPercent is number &&
+             data.preferentialDiscountPercent >= 0 &&
+             data.preferentialDiscountPercent <= 100 &&
+             data.preferentialAutoPrompt is bool &&
+             validString(data.customerMessageTemplate, 0, 5000) &&
+             validString(data.driverDispatchTemplate, 0, 5000) &&
+             isValidList(data.zones, 50) &&
+             isValidList(data.catalogProducts, 100);
+    }
+
+    function isValidConfig(data) {
+      return isValidConfigFields() &&
+             isValidConfigStoreAndPricing(data) &&
+             isValidConfigScheduleAndSurcharges(data) &&
+             isValidConfigTemplatesAndLists(data);
+    }
+
+    function isValidStaff(data, staffId) {
+      return hasRequiredFields(['id', 'name', 'role', 'accessToken', 'active']) &&
+             hasOnlyAllowedFields(['id', 'name', 'role', 'accessToken', 'active']) &&
+             validString(data.id, 1, 100) &&
+             data.id == staffId &&
+             validString(data.name, 1, 100) &&
+             data.role is string &&
+             data.role in ['ADMIN', 'DISPATCHER'] &&
+             validString(data.accessToken, 0, 32) &&
+             data.active is bool;
+    }
+
+    function isValidCourier(data, courierId) {
+      let allowed = [
+        'id', 'name', 'initials', 'badgeTag', 'vehicleType', 'vehicleModel',
+        'plate', 'phone', 'documentId', 'shift', 'rating', 'status',
+        'statusDetail', 'includeNameInCustomerMessage',
+        'includePhoneInCustomerMessage', 'accessToken', 'tokenActive'
+      ];
+      return hasRequiredFields(allowed) &&
+             hasOnlyAllowedFields(allowed) &&
+             validString(data.id, 1, 100) &&
+             data.id == courierId &&
+             validString(data.name, 1, 100) &&
+             validString(data.initials, 0, 10) &&
+             validString(data.badgeTag, 0, 50) &&
+             validString(data.vehicleType, 0, 50) &&
+             validString(data.vehicleModel, 0, 100) &&
+             validString(data.plate, 0, 30) &&
+             validString(data.phone, 0, 30) &&
+             validString(data.documentId, 0, 50) &&
+             validString(data.shift, 0, 50) &&
+             data.rating is number && data.rating >= 0 && data.rating <= 5 &&
+             data.status in ['AVAILABLE', 'ON_ROUTE', 'OFF_DUTY'] &&
+             validString(data.statusDetail, 0, 150) &&
+             data.includeNameInCustomerMessage is bool &&
+             data.includePhoneInCustomerMessage is bool &&
+             validString(data.accessToken, 0, 32) &&
+             data.tokenActive is bool;
+    }
+
+    function isValidOrderFields() {
+      let allowed = [
+        'id', 'dateIso', 'timestamp', 'customerNote', 'customerPhone',
+        'orderComments', 'approximateDeliveryTime', 'receiptPhotoUri',
+        'courierId', 'courierName', 'courierInitials', 'courierPhone',
+        'paymentMethod', 'transferBank', 'paymentDetail', 'receiptId',
+        'destinationLat', 'destinationLng', 'destinationLabel', 'capturedAtTime',
+        'distanceKm', 'durationMinutes', 'modeLabel', 'surchargesSummary',
+        'productAmount', 'deliveryFee', 'totalAmount', 'currencySymbol',
+        'orderStatus', 'driverSettlementNote', 'isDriverPaid', 'driverPaidAt',
+        'isPaymentPendingOnDelivery', 'partialTransferAmount', 'partialCashAmount',
+        'cashPaidAmount', 'cashPaidCurrency', 'exchangeRateUsed',
+        'changeProvider', 'changeAmount', 'storeChangeAdvance',
+        'cashPaidNioAmount', 'cashPaidUsdAmount', 'paymentLines',
+        'createdByUserId', 'createdByName', 'updatedByName', 'updatedAtMillis',
+        'deliveredAt', 'driverComments'
+      ];
+      return hasRequiredFields(allowed) && hasOnlyAllowedFields(allowed);
+    }
+
+    function isValidOrderCustomerAndCourier(data, orderId) {
+      return validString(data.id, 1, 100) &&
+             data.id == orderId &&
+             validString(data.dateIso, 0, 20) &&
+             validString(data.timestamp, 0, 50) &&
+             validString(data.customerNote, 0, 1000) &&
+             validString(data.customerPhone, 0, 50) &&
+             validString(data.orderComments, 0, 1000) &&
+             validString(data.approximateDeliveryTime, 0, 50) &&
+             validString(data.receiptPhotoUri, 0, 1000) &&
+             validString(data.courierId, 0, 100) &&
+             validString(data.courierName, 0, 100) &&
+             validString(data.courierInitials, 0, 10) &&
+             validString(data.courierPhone, 0, 30);
+    }
+
+    function isValidOrderRoutingAndAmounts(data) {
+      return isValidLat(data.destinationLat) &&
+             isValidLng(data.destinationLng) &&
+             validString(data.destinationLabel, 0, 500) &&
+             validString(data.capturedAtTime, 0, 50) &&
+             isNonNegativeNumber(data.distanceKm) &&
+             data.durationMinutes is int && data.durationMinutes >= 0 &&
+             validString(data.modeLabel, 0, 100) &&
+             validString(data.surchargesSummary, 0, 500) &&
+             isNonNegativeNumber(data.productAmount) &&
+             isNonNegativeNumber(data.deliveryFee) &&
+             isNonNegativeNumber(data.totalAmount) &&
+             validString(data.currencySymbol, 1, 10);
+    }
+
+    function isValidOrderPaymentAndAudit(data) {
+      return data.paymentMethod in ['CASH', 'TRANSFER', 'POS', 'MIXED'] &&
+             validString(data.transferBank, 0, 50) &&
+             validString(data.paymentDetail, 0, 500) &&
+             validString(data.receiptId, 0, 50) &&
+             data.orderStatus in ['EN_RUTA', 'ENTREGADO', 'CANCELADO'] &&
+             validString(data.driverSettlementNote, 0, 500) &&
+             data.isDriverPaid is bool &&
+             validString(data.driverPaidAt, 0, 50) &&
+             data.isPaymentPendingOnDelivery is bool &&
+             isNonNegativeNumber(data.partialTransferAmount) &&
+             isNonNegativeNumber(data.partialCashAmount) &&
+             isNonNegativeNumber(data.cashPaidAmount) &&
+             data.cashPaidCurrency in ['NIO', 'USD', 'MIXED_NIO_USD'] &&
+             isPositiveNumber(data.exchangeRateUsed) &&
+             data.changeProvider in ['NONE', 'STORE', 'DRIVER'] &&
+             isNonNegativeNumber(data.changeAmount) &&
+             isNonNegativeNumber(data.storeChangeAdvance) &&
+             isNonNegativeNumber(data.cashPaidNioAmount) &&
+             isNonNegativeNumber(data.cashPaidUsdAmount) &&
+             isValidList(data.paymentLines, 20) &&
+             validString(data.createdByUserId, 0, 100) &&
+             validString(data.createdByName, 0, 100) &&
+             validString(data.updatedByName, 0, 100) &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             validString(data.deliveredAt, 0, 50) &&
+             isValidList(data.driverComments, 100);
+    }
+
+    function isValidOrder(data, orderId) {
+      return isValidOrderFields() &&
+             isValidOrderCustomerAndCourier(data, orderId) &&
+             isValidOrderRoutingAndAmounts(data) &&
+             isValidOrderPaymentAndAudit(data);
+    }
+
+    function isValidOrderCommentMap(cmt) {
+      return cmt is map &&
+             cmt.keys().hasAll(['id', 'authorName', 'authorRole', 'message', 'timestamp', 'createdAtMillis']) &&
+             cmt.keys().hasOnly(['id', 'authorName', 'authorRole', 'message', 'timestamp', 'createdAtMillis']) &&
+             validString(cmt.id, 1, 100) &&
+             validString(cmt.authorName, 1, 100) &&
+             validString(cmt.authorRole, 1, 50) &&
+             validString(cmt.message, 1, 1000) &&
+             validString(cmt.timestamp, 0, 50) &&
+             cmt.createdAtMillis is int && cmt.createdAtMillis >= 0;
+    }
+
+    function isValidCourierCommentsUpdate(newComments, oldComments) {
+      return newComments.hasAll(oldComments) &&
+             newComments.size() <= oldComments.size() + 1 &&
+             (newComments.size() == oldComments.size() ||
+              isValidOrderCommentMap(newComments[newComments.size() - 1]));
+    }
+
+    function isValidCourierOrderUpdate(newData, oldData) {
+      return oldData.orderStatus in ['EN_RUTA', 'ENTREGADO'] &&
+             newData.diff(oldData).affectedKeys().hasOnly([
+               'orderStatus', 'deliveredAt', 'driverComments', 'updatedByName', 'updatedAtMillis'
+             ]) &&
+             newData.orderStatus in ['EN_RUTA', 'ENTREGADO'] &&
+             isValidCourierCommentsUpdate(newData.driverComments, oldData.driverComments);
+    }
+
+    // ===============================================================
+    // ColorShop Store Collections (/stores/colorshop/...)
+    // ===============================================================
+
+    match /stores/colorshop {
+
+      // 1. Access Tokens: direct lookup only (no list enumeration).
+      match /access_tokens/{tokenCode} {
+        allow get: if isAuthenticated();
+        allow list: if false;
+
+        // Allow initial bootstrap of root admin token 1001 once, or active ADMIN writes.
+        allow create: if isAuthenticated() &&
+                         isValidAccessToken(request.resource.data, tokenCode) &&
+                         (
+                           isActiveAdmin() ||
+                           (
+                             tokenCode == '1001' &&
+                             !exists(/databases/$(database)/documents/stores/colorshop/access_tokens/1001) &&
+                             request.resource.data.role == 'ADMIN' &&
+                             request.resource.data.active == true
+                           )
+                         );
+
+        allow update: if isActiveAdmin() &&
+                         isValidAccessToken(request.resource.data, tokenCode);
+
+        allow delete: if isActiveAdmin();
+      }
+
+      // 2. Sessions: bound to the caller's Firebase Auth UID and an active matching token.
+      match /sessions/{uid} {
+        allow get: if isOwner(uid);
+        allow list: if false;
+
+        allow create, update: if isOwner(uid) &&
+                                 isValidSession(request.resource.data) &&
+                                 sessionMatchesActiveToken(request.resource.data);
+
+        allow delete: if false;
+      }
+
+      // 3. Store & Pricing Config: readable by any active role; writable by ADMIN or DISPATCHER.
+      match /config/main {
+        allow get: if isActiveAnyRole();
+        allow list: if false;
+
+        allow create, update: if isActiveStoreStaff() &&
+                                 isValidConfig(request.resource.data);
+
+        allow delete: if false;
+      }
+
+      // 4. Staff Members: readable by ADMIN or DISPATCHER; writable only by ADMIN.
+      match /staff/{staffId} {
+        allow read: if isActiveStoreStaff();
+
+        allow create: if isActiveAdmin() &&
+                         isValidStaff(request.resource.data, staffId);
+
+        allow update: if isActiveAdmin() &&
+                         isValidStaff(request.resource.data, staffId) &&
+                         areImmutableFieldsUnchanged(['id']);
+
+        allow delete: if isActiveAdmin();
+      }
+
+      // 5. Couriers: full access for ADMIN/DISPATCHER; individual get for matching COURIER.
+      match /couriers/{courierId} {
+        allow get: if isActiveStoreStaff() ||
+                      (isActiveCourier() && courierId == activeCourierId());
+        allow list: if isActiveStoreStaff();
+
+        allow create: if isActiveStoreStaff() &&
+                         isValidCourier(request.resource.data, courierId);
+
+        allow update: if isActiveStoreStaff() &&
+                         isValidCourier(request.resource.data, courierId) &&
+                         areImmutableFieldsUnchanged(['id']);
+
+        allow delete: if isActiveStoreStaff();
+      }
+
+      // 6. Orders: full access for ADMIN/DISPATCHER; scoped read & limited status/comment update for COURIER.
+      match /orders/{orderId} {
+        allow read: if isActiveStoreStaff() ||
+                       (isActiveCourier() && resource.data.courierId == activeCourierId());
+
+        allow create: if isActiveStoreStaff() &&
+                         isValidOrder(request.resource.data, orderId);
+
+        allow update: if isValidOrder(request.resource.data, orderId) &&
+                         areImmutableFieldsUnchanged(['id', 'createdByUserId', 'createdByName']) &&
+                         (
+                           isActiveStoreStaff() ||
+                           (
+                             isActiveCourier() &&
+                             resource.data.courierId == activeCourierId() &&
+                             isValidCourierOrderUpdate(request.resource.data, resource.data)
+                           )
+                         );
+
+        allow delete: if isActiveStoreStaff();
+      }
+    }
+  }
+}

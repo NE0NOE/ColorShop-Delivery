@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -124,6 +125,7 @@ fun HistoryScreen(
     onDeleteRecord: (String) -> Unit,
     onUpdateOrderStatus: (String, OrderStatus) -> Unit = { _, _ -> },
     onToggleDriverPaid: (String) -> Unit = {},
+    onAddOrderComment: (String, String) -> Unit = { _, _ -> },
     onNavigateToQuote: (() -> Unit)? = null,
     onClearAll: () -> Unit
 ) {
@@ -1710,6 +1712,7 @@ fun HistoryScreen(
                         onUpdateStatus = { newStatus -> onUpdateOrderStatus(record.id, newStatus) },
                         onRequestCancel = { recordPendingCancel = record },
                         onToggleDriverPaid = { onToggleDriverPaid(record.id) },
+                        onAddComment = { msg -> onAddOrderComment(record.id, msg) },
                         onRequestDelete = { recordPendingDelete = record }
                     )
                 }
@@ -1787,11 +1790,13 @@ private fun TimelineHistoryItem(
     onUpdateStatus: (OrderStatus) -> Unit = {},
     onRequestCancel: () -> Unit = {},
     onToggleDriverPaid: () -> Unit = {},
+    onAddComment: (String) -> Unit = {},
     onRequestDelete: () -> Unit
 ) {
     val context = LocalContext.current
     var expandedNotes by remember { mutableStateOf(false) }
     var showFullPhotoDialog by remember { mutableStateOf(false) }
+    var commentDraft by remember(record.id) { mutableStateOf("") }
 
     val timeParts = record.timestamp.split(" ")
     val hourPart = timeParts.getOrNull(0) ?: record.timestamp
@@ -2084,6 +2089,22 @@ private fun TimelineHistoryItem(
                             fontWeight = FontWeight.ExtraBold,
                             color = ColorShopDeepPlum
                         )
+                        if (record.createdByName.isNotBlank()) {
+                            Text(
+                                text = "👤 Encargó: ${record.createdByName}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ColorShopPrimary
+                            )
+                        }
+                        if (record.deliveredAt.isNotBlank()) {
+                            Text(
+                                text = "✅ Entregado: ${record.deliveredAt}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF2E7D32)
+                            )
+                        }
                     }
 
                     Column(horizontalAlignment = Alignment.End) {
@@ -2633,7 +2654,11 @@ private fun TimelineHistoryItem(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "Ver Comprobante y Notas (${record.receiptId})",
+                                    text = if (record.driverComments.isNotEmpty()) {
+                                        "Ver Comprobante, Notas y Chat (${record.driverComments.size})"
+                                    } else {
+                                        "Ver Comprobante y Notas (${record.receiptId})"
+                                    },
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = ColorShopPrimary
@@ -2684,6 +2709,122 @@ private fun TimelineHistoryItem(
                                     fontSize = 11.sp,
                                     color = ColorShopMutedPlum
                                 )
+
+                                if (record.paymentLines.isNotEmpty()) {
+                                    Surface(
+                                        color = ColorShopSurfaceLow,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = "🧩 Bloques de pago (${record.paymentLines.size}):",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = ColorShopDeepPlum
+                                            )
+                                            record.paymentLines.forEachIndexed { idx, line ->
+                                                Text(
+                                                    text = "${idx + 1}. ${line.method.emoji} ${line.method.label} · ${line.currency.symbol} ${String.format(Locale.US, "%.2f", line.amountInLineCurrency)}" +
+                                                        (if (line.method.name == "TRANSFER") " (${line.bank.displayName})" else ""),
+                                                    fontSize = 11.sp,
+                                                    color = ColorShopDeepPlum
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Comentarios Tienda <-> Motorizado en vivo
+                                Surface(
+                                    color = ColorShopSurfaceLow.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, ColorShopSurfaceHigh, RoundedCornerShape(12.dp))
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "💬 Comentarios Tienda ↔ Motorizado (${record.driverComments.size})",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = ColorShopDeepPlum
+                                        )
+                                        if (record.driverComments.isEmpty()) {
+                                            Text(
+                                                text = "Sin mensajes todavía. Escribe una indicación o consulta para el motorizado.",
+                                                fontSize = 11.sp,
+                                                color = ColorShopMutedPlum
+                                            )
+                                        } else {
+                                            record.driverComments.forEach { c ->
+                                                Surface(
+                                                    color = Color.White,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                                                        Text(
+                                                            text = "${c.authorName} (${c.authorRole}) · ${c.timestamp}",
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = ColorShopPrimary
+                                                        )
+                                                        Text(
+                                                            text = c.message,
+                                                            fontSize = 12.sp,
+                                                            color = ColorShopDeepPlum
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            OutlinedTextField(
+                                                value = commentDraft,
+                                                onValueChange = { commentDraft = it },
+                                                placeholder = { Text("Responder al motorizado...", fontSize = 11.sp) },
+                                                singleLine = true,
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedBorderColor = ColorShopPrimary,
+                                                    unfocusedBorderColor = ColorShopSurfaceHigh,
+                                                    focusedContainerColor = Color.White,
+                                                    unfocusedContainerColor = Color.White
+                                                ),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    if (commentDraft.isNotBlank()) {
+                                                        onAddComment(commentDraft)
+                                                        commentDraft = ""
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .size(42.dp)
+                                                    .clip(CircleShape)
+                                                    .background(ColorShopPrimary)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Send,
+                                                    contentDescription = "Enviar",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
 
                                 // Miniatura de foto de recibo / respaldo si existe
                                 if (receiptBitmap != null) {

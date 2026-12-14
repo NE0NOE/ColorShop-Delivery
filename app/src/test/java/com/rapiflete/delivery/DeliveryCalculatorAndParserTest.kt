@@ -6,7 +6,10 @@ import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.DistanceCalculationMode
 import com.rapiflete.delivery.model.FrozenDestination
 import com.rapiflete.delivery.model.GeoCoordinate
+import com.rapiflete.delivery.model.LineCurrency
 import com.rapiflete.delivery.model.OrderStatus
+import com.rapiflete.delivery.model.PaymentLine
+import com.rapiflete.delivery.model.PaymentLineMethod
 import com.rapiflete.delivery.model.PaymentMethodType
 import com.rapiflete.delivery.model.RoundingMode
 import com.rapiflete.delivery.model.RouteResult
@@ -17,6 +20,7 @@ import com.rapiflete.delivery.model.TransferBankType
 import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateCourierCashCurrencySummary
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
+import com.rapiflete.delivery.model.calculatePaymentLinesSummary
 import com.rapiflete.delivery.model.defaultCatalogProducts
 import com.rapiflete.delivery.util.LocationParserAndFreezer
 import com.rapiflete.delivery.util.RoutingAndFareCalculator
@@ -1551,5 +1555,171 @@ class DeliveryCalculatorAndParserTest {
         )
         assertTrue(settlementNote.contains("$ 20 (equiv. C$ 732) + C$ 200 = C$ 932 al T/C 36.60"))
         assertTrue(settlementNote.contains("depositas a tienda C$ 872"))
+    }
+
+    @Test
+    fun `payment lines permutation 1 - USD transfer plus NIO cash remainder`() {
+        // Total = 500 prod + 100 fee = 600 C$. Transfer USD 10 (@36.60 = 366 C$) + Cash C$ 234.
+        val lines = listOf(
+            PaymentLine(
+                id = "l1",
+                method = PaymentLineMethod.TRANSFER,
+                currency = LineCurrency.USD,
+                amountInLineCurrency = 10.0,
+                bank = TransferBankType.BAC
+            ),
+            PaymentLine(
+                id = "l2",
+                method = PaymentLineMethod.CASH,
+                currency = LineCurrency.NIO,
+                amountInLineCurrency = 234.0
+            )
+        )
+        val summary = calculatePaymentLinesSummary(
+            lines = lines,
+            productAmount = 500.0,
+            deliveryFee = 100.0,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60
+        )
+
+        assertTrue(summary.isBalanced)
+        assertEquals(600.0, summary.totalAppliedBase, 0.01)
+        assertEquals(366.0, summary.totalTransferBase, 0.01)
+        assertEquals(234.0, summary.totalCashToCollectBase, 0.01)
+        assertEquals(100.0, summary.driverCashRetained, 0.01)
+        assertEquals(134.0, summary.storeCashOwedByDriver, 0.01)
+        assertEquals(0.0, summary.driverPendingFromStore, 0.01)
+        assertTrue(summary.isDriverFullyPaidByCash)
+        assertEquals(PaymentMethodType.MIXED, summary.derivedPaymentMethod)
+    }
+
+    @Test
+    fun `payment lines permutation 2 - NIO transfer plus USD cash with store vs driver change`() {
+        // Total = 400 prod + 66 fee = 466 C$. Transfer C$ 100 + Cash USD 10 (366 C$), client pays $20 bill (732 C$, change = 366 C$).
+        val baseLines = listOf(
+            PaymentLine(
+                id = "l1",
+                method = PaymentLineMethod.TRANSFER,
+                currency = LineCurrency.NIO,
+                amountInLineCurrency = 100.0,
+                bank = TransferBankType.LAFISE
+            ),
+            PaymentLine(
+                id = "l2",
+                method = PaymentLineMethod.CASH,
+                currency = LineCurrency.USD,
+                amountInLineCurrency = 10.0,
+                cashTenderedInLineCurrency = 20.0,
+                changeProvider = ChangeProvider.STORE
+            )
+        )
+        val storeChangeSummary = calculatePaymentLinesSummary(
+            lines = baseLines,
+            productAmount = 400.0,
+            deliveryFee = 66.0,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60
+        )
+        assertTrue(storeChangeSummary.isBalanced)
+        assertEquals(366.0, storeChangeSummary.totalChangeDueBase, 0.01)
+        assertEquals(366.0, storeChangeSummary.totalStoreChangeAdvanceBase, 0.01)
+        assertEquals(20.0, storeChangeSummary.totalCashUsdHeld, 0.01)
+        assertEquals(66.0, storeChangeSummary.driverCashRetained, 0.01)
+        // Store cash owed = (366 + 366) - 66 = 666 C$
+        assertEquals(666.0, storeChangeSummary.storeCashOwedByDriver, 0.01)
+
+        val driverChangeSummary = calculatePaymentLinesSummary(
+            lines = listOf(baseLines[0], baseLines[1].copy(changeProvider = ChangeProvider.DRIVER)),
+            productAmount = 400.0,
+            deliveryFee = 66.0,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60
+        )
+        assertEquals(0.0, driverChangeSummary.totalStoreChangeAdvanceBase, 0.01)
+        assertEquals(366.0, driverChangeSummary.driverSelfChangeInNio, 0.01)
+        assertEquals(300.0, driverChangeSummary.storeCashOwedByDriver, 0.01)
+    }
+
+    @Test
+    fun `payment lines permutation 3 - NIO cash plus USD cash blocks`() {
+        // Total = 466 C$ paid with C$ 100 + $10 (@36.60 = 366 C$)
+        val lines = listOf(
+            PaymentLine(id = "c1", method = PaymentLineMethod.CASH, currency = LineCurrency.NIO, amountInLineCurrency = 100.0),
+            PaymentLine(id = "c2", method = PaymentLineMethod.CASH, currency = LineCurrency.USD, amountInLineCurrency = 10.0)
+        )
+        val summary = calculatePaymentLinesSummary(
+            lines = lines,
+            productAmount = 400.0,
+            deliveryFee = 66.0,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60
+        )
+        assertTrue(summary.isBalanced)
+        assertEquals(100.0, summary.totalCashNioHeld, 0.01)
+        assertEquals(10.0, summary.totalCashUsdHeld, 0.01)
+        assertEquals(CashPaymentCurrency.MIXED_NIO_USD, summary.derivedCashCurrency)
+        assertEquals(PaymentMethodType.CASH, summary.derivedPaymentMethod)
+        assertEquals(66.0, summary.driverCashRetained, 0.01)
+        assertEquals(400.0, summary.storeCashOwedByDriver, 0.01)
+    }
+
+    @Test
+    fun `payment lines permutation 4 - POS plus partial NIO cash less than delivery fee`() {
+        // Total = 500 prod + 100 fee = 600 C$. POS = 560 C$, Cash = 40 C$ (less than 100 fee).
+        val lines = listOf(
+            PaymentLine(id = "p1", method = PaymentLineMethod.POS, currency = LineCurrency.NIO, amountInLineCurrency = 560.0),
+            PaymentLine(id = "c1", method = PaymentLineMethod.CASH, currency = LineCurrency.NIO, amountInLineCurrency = 40.0)
+        )
+        val summary = calculatePaymentLinesSummary(
+            lines = lines,
+            productAmount = 500.0,
+            deliveryFee = 100.0,
+            baseCurrencySymbol = "C$",
+            exchangeRate = 36.60
+        )
+        assertTrue(summary.isBalanced)
+        assertEquals(560.0, summary.totalPosBase, 0.01)
+        assertEquals(40.0, summary.driverCashRetained, 0.01)
+        assertEquals(0.0, summary.storeCashOwedByDriver, 0.01)
+        assertEquals(60.0, summary.driverPendingFromStore, 0.01)
+        assertTrue(!summary.isDriverFullyPaidByCash)
+        assertEquals(PaymentMethodType.MIXED, summary.derivedPaymentMethod)
+    }
+
+    @Test
+    fun `saved quote record delegates settlement and currency totals to paymentLines when present`() {
+        val lines = listOf(
+            PaymentLine(id = "t1", method = PaymentLineMethod.TRANSFER, currency = LineCurrency.USD, amountInLineCurrency = 10.0, bank = TransferBankType.BAC),
+            PaymentLine(id = "c1", method = PaymentLineMethod.CASH, currency = LineCurrency.NIO, amountInLineCurrency = 234.0)
+        )
+        val record = SavedQuoteRecord(
+            id = "rec_blocks_1",
+            dateIso = "2026-12-12",
+            timestamp = "02:00 PM",
+            customerNote = "Cliente Bloques",
+            courierId = "c_walter",
+            courierName = "Walter",
+            paymentMethod = PaymentMethodType.MIXED,
+            productAmount = 500.0,
+            deliveryFee = 100.0,
+            totalAmount = 600.0,
+            currencySymbol = "C$",
+            exchangeRateUsed = 36.60,
+            paymentLines = lines
+        )
+
+        assertEquals(366.0, record.effectiveTransferAmount, 0.01)
+        assertEquals(234.0, record.effectiveCashToCollect, 0.01)
+        assertEquals(100.0, record.driverCashRetained, 0.01)
+        assertEquals(134.0, record.storeCashOwedByDriver, 0.01)
+        assertEquals(0.0, record.driverPendingFromStore, 0.01)
+
+        val courierSummary = calculateCourierCashCurrencySummary(listOf(record), fallbackExchangeRate = 36.60)
+        assertEquals(1, courierSummary.activeCashOrderCount)
+        assertEquals(234.0, courierSummary.totalNioInHand, 0.01)
+        assertEquals(0.0, courierSummary.totalUsdInHand, 0.01)
+        assertEquals(100.0, courierSummary.totalDriverCashRetained, 0.01)
+        assertEquals(134.0, courierSummary.totalStoreCashOwedByDriver, 0.01)
     }
 }

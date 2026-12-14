@@ -12,8 +12,8 @@ android {
         applicationId = "com.rapiflete.delivery"
         minSdk = 24
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.10.0"
+        versionCode = 15
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -43,6 +43,23 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    flavorDimensions += "role"
+    productFlavors {
+        create("tienda") {
+            dimension = "role"
+            applicationId = "com.rapiflete.delivery"
+            buildConfigField("Boolean", "IS_DRIVER_APP", "false")
+            resValue("string", "app_name", "ColorShop Delivery")
+        }
+        create("motorizado") {
+            dimension = "role"
+            applicationId = "com.rapiflete.delivery.motorizado"
+            buildConfigField("Boolean", "IS_DRIVER_APP", "true")
+            resValue("string", "app_name", "ColorShop Motorizado")
+        }
     }
 
     packaging {
@@ -70,7 +87,20 @@ dependencies {
 
     // Coroutines for OSRM route calculation & Google Maps short-link resolution
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
+
+    // Firebase (Firestore offline-first + Anonymous Auth for token-based sessions)
+    implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
+    implementation("com.google.firebase:firebase-firestore")
+    implementation("com.google.firebase:firebase-auth")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+if (file("google-services.json").exists() ||
+    file("src/tienda/google-services.json").exists() ||
+    file("src/motorizado/google-services.json").exists()
+) {
+    apply(plugin = "com.google.gms.google-services")
 }

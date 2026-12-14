@@ -2,20 +2,28 @@ package com.rapiflete.delivery.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.rapiflete.delivery.model.ActiveSession
 import com.rapiflete.delivery.model.CashPaymentCurrency
 import com.rapiflete.delivery.model.CatalogProductPreset
 import com.rapiflete.delivery.model.ChangeProvider
 import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.CourierStatus
 import com.rapiflete.delivery.model.DistanceCalculationMode
+import com.rapiflete.delivery.model.LineCurrency
+import com.rapiflete.delivery.model.OrderComment
 import com.rapiflete.delivery.model.OrderStatus
+import com.rapiflete.delivery.model.PaymentLine
+import com.rapiflete.delivery.model.PaymentLineMethod
 import com.rapiflete.delivery.model.PaymentMethodType
 import com.rapiflete.delivery.model.RoundingMode
 import com.rapiflete.delivery.model.SavedQuoteRecord
 import com.rapiflete.delivery.model.ShareOutputFormat
 import com.rapiflete.delivery.model.SpecialZoneRule
+import com.rapiflete.delivery.model.StaffMember
 import com.rapiflete.delivery.model.StoreAndPricingConfig
 import com.rapiflete.delivery.model.SurchargeType
+import com.rapiflete.delivery.model.TransferBankType
+import com.rapiflete.delivery.model.UserRole
 import com.rapiflete.delivery.model.defaultCatalogProducts
 import org.json.JSONArray
 import org.json.JSONObject
@@ -140,7 +148,11 @@ class PreferencesRepository(context: Context) {
                         status = runCatching { CourierStatus.valueOf(obj.optString("status")) }.getOrDefault(CourierStatus.AVAILABLE),
                         statusDetail = obj.optString("statusDetail", "Disponible en tienda matriz"),
                         includeNameInCustomerMessage = obj.optBoolean("includeNameInCustomerMessage", true),
-                        includePhoneInCustomerMessage = obj.optBoolean("includePhoneInCustomerMessage", true)
+                        includePhoneInCustomerMessage = obj.optBoolean("includePhoneInCustomerMessage", true),
+                        accessToken = obj.optString("accessToken", "").ifBlank {
+                            if (obj.optString("id") == "c_walter") "5328" else (1000..9999).random().toString()
+                        },
+                        tokenActive = obj.optBoolean("tokenActive", true)
                     )
                 )
             }
@@ -176,6 +188,8 @@ class PreferencesRepository(context: Context) {
                     put("statusDetail", c.statusDetail)
                     put("includeNameInCustomerMessage", c.includeNameInCustomerMessage)
                     put("includePhoneInCustomerMessage", c.includePhoneInCustomerMessage)
+                    put("accessToken", c.accessToken)
+                    put("tokenActive", c.tokenActive)
                 }
             )
         }
@@ -326,7 +340,15 @@ class PreferencesRepository(context: Context) {
                         changeAmount = obj.optDouble("changeAmount", 0.0),
                         storeChangeAdvance = obj.optDouble("storeChangeAdvance", 0.0),
                         cashPaidNioAmount = obj.optDouble("cashPaidNioAmount", 0.0),
-                        cashPaidUsdAmount = obj.optDouble("cashPaidUsdAmount", 0.0)
+                        cashPaidUsdAmount = obj.optDouble("cashPaidUsdAmount", 0.0),
+                        courierId = obj.optString("courierId", ""),
+                        paymentLines = parsePaymentLines(obj.optJSONArray("paymentLines")),
+                        createdByUserId = obj.optString("createdByUserId", ""),
+                        createdByName = obj.optString("createdByName", ""),
+                        updatedByName = obj.optString("updatedByName", ""),
+                        updatedAtMillis = obj.optLong("updatedAtMillis", 0L),
+                        deliveredAt = obj.optString("deliveredAt", ""),
+                        driverComments = parseOrderComments(obj.optJSONArray("driverComments"))
                     )
                 )
             }
@@ -382,10 +404,186 @@ class PreferencesRepository(context: Context) {
                 put("storeChangeAdvance", record.storeChangeAdvance)
                 put("cashPaidNioAmount", record.cashPaidNioAmount)
                 put("cashPaidUsdAmount", record.cashPaidUsdAmount)
+                put("courierId", record.courierId)
+                put("paymentLines", serializePaymentLines(record.paymentLines))
+                put("createdByUserId", record.createdByUserId)
+                put("createdByName", record.createdByName)
+                put("updatedByName", record.updatedByName)
+                put("updatedAtMillis", record.updatedAtMillis)
+                put("deliveredAt", record.deliveredAt)
+                put("driverComments", serializeOrderComments(record.driverComments))
             }
             arr.put(obj)
         }
         prefs.edit().putString("quote_history_json", arr.toString()).apply()
+    }
+
+    fun loadStaffMembers(): List<StaffMember> {
+        val raw = prefs.getString("staff_members_json", null) ?: return defaultStaffMembers().also { saveStaffMembers(it) }
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<StaffMember>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    StaffMember(
+                        id = obj.optString("id"),
+                        name = obj.optString("name"),
+                        role = runCatching { UserRole.valueOf(obj.optString("role")) }.getOrDefault(UserRole.DISPATCHER),
+                        accessToken = obj.optString("accessToken"),
+                        active = obj.optBoolean("active", true)
+                    )
+                )
+            }
+            if (list.isEmpty()) defaultStaffMembers() else list
+        } catch (_: Exception) {
+            defaultStaffMembers()
+        }
+    }
+
+    fun saveStaffMembers(staff: List<StaffMember>) {
+        val arr = JSONArray()
+        staff.forEach { s ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("role", s.role.name)
+                    put("accessToken", s.accessToken)
+                    put("active", s.active)
+                }
+            )
+        }
+        prefs.edit().putString("staff_members_json", arr.toString()).apply()
+    }
+
+    fun loadActiveSession(): ActiveSession? {
+        val raw = prefs.getString("active_session_json", null) ?: return null
+        return try {
+            val obj = JSONObject(raw)
+            val userId = obj.optString("userId")
+            val token = obj.optString("accessToken")
+            if (userId.isBlank() || token.isBlank()) return null
+            ActiveSession(
+                userId = userId,
+                displayName = obj.optString("displayName", "Usuario"),
+                role = runCatching { UserRole.valueOf(obj.optString("role")) }.getOrDefault(UserRole.DISPATCHER),
+                accessToken = token,
+                courierId = obj.optString("courierId", ""),
+                isCloudLinked = obj.optBoolean("isCloudLinked", false)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveActiveSession(session: ActiveSession?) {
+        if (session == null) {
+            prefs.edit().remove("active_session_json").apply()
+            return
+        }
+        val obj = JSONObject().apply {
+            put("userId", session.userId)
+            put("displayName", session.displayName)
+            put("role", session.role.name)
+            put("accessToken", session.accessToken)
+            put("courierId", session.courierId)
+            put("isCloudLinked", session.isCloudLinked)
+        }
+        prefs.edit().putString("active_session_json", obj.toString()).apply()
+    }
+
+    private fun defaultStaffMembers(): List<StaffMember> = listOf(
+        StaffMember(
+            id = "staff_admin",
+            name = "Admin Principal",
+            role = UserRole.ADMIN,
+            accessToken = "1001",
+            active = true
+        ),
+        StaffMember(
+            id = "staff_caja1",
+            name = "Caja 1",
+            role = UserRole.DISPATCHER,
+            accessToken = "1002",
+            active = true
+        )
+    )
+
+    private fun parsePaymentLines(arr: JSONArray?): List<PaymentLine> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val list = ArrayList<PaymentLine>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            list.add(
+                PaymentLine(
+                    id = obj.optString("id").ifBlank { "pl_$i" },
+                    method = runCatching { PaymentLineMethod.valueOf(obj.optString("method")) }.getOrDefault(PaymentLineMethod.CASH),
+                    currency = runCatching { LineCurrency.valueOf(obj.optString("currency")) }.getOrDefault(LineCurrency.NIO),
+                    amountInLineCurrency = obj.optDouble("amountInLineCurrency", 0.0),
+                    bank = runCatching { TransferBankType.valueOf(obj.optString("bank")) }.getOrDefault(TransferBankType.BAC),
+                    isPendingOnDelivery = obj.optBoolean("isPendingOnDelivery", false),
+                    cashTenderedInLineCurrency = obj.optDouble("cashTenderedInLineCurrency", 0.0),
+                    changeProvider = runCatching { ChangeProvider.valueOf(obj.optString("changeProvider")) }.getOrDefault(ChangeProvider.NONE)
+                )
+            )
+        }
+        return list
+    }
+
+    private fun serializePaymentLines(lines: List<PaymentLine>): JSONArray {
+        val arr = JSONArray()
+        lines.forEach { line ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", line.id)
+                    put("method", line.method.name)
+                    put("currency", line.currency.name)
+                    put("amountInLineCurrency", line.amountInLineCurrency)
+                    put("bank", line.bank.name)
+                    put("isPendingOnDelivery", line.isPendingOnDelivery)
+                    put("cashTenderedInLineCurrency", line.cashTenderedInLineCurrency)
+                    put("changeProvider", line.changeProvider.name)
+                }
+            )
+        }
+        return arr
+    }
+
+    private fun parseOrderComments(arr: JSONArray?): List<OrderComment> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val list = ArrayList<OrderComment>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            list.add(
+                OrderComment(
+                    id = obj.optString("id").ifBlank { "cmt_$i" },
+                    authorName = obj.optString("authorName", ""),
+                    authorRole = obj.optString("authorRole", ""),
+                    message = obj.optString("message", ""),
+                    timestamp = obj.optString("timestamp", ""),
+                    createdAtMillis = obj.optLong("createdAtMillis", 0L)
+                )
+            )
+        }
+        return list
+    }
+
+    private fun serializeOrderComments(comments: List<OrderComment>): JSONArray {
+        val arr = JSONArray()
+        comments.forEach { c ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("authorName", c.authorName)
+                    put("authorRole", c.authorRole)
+                    put("message", c.message)
+                    put("timestamp", c.timestamp)
+                    put("createdAtMillis", c.createdAtMillis)
+                }
+            )
+        }
+        return arr
     }
 
     private fun defaultCouriers(): List<CourierDriver> = listOf(
@@ -402,7 +600,9 @@ class PreferencesRepository(context: Context) {
             shift = "Completo",
             rating = 5.0,
             status = CourierStatus.AVAILABLE,
-            statusDetail = "Disponible para entregas"
+            statusDetail = "Disponible para entregas",
+            accessToken = "5328",
+            tokenActive = true
         )
     )
 

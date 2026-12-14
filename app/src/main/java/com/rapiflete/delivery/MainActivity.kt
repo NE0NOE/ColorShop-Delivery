@@ -24,11 +24,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
+import com.rapiflete.delivery.driver.DriverAppScreen
+import com.rapiflete.delivery.driver.DriverViewModel
 import com.rapiflete.delivery.ui.components.ColorShopSplashScreen
 import com.rapiflete.delivery.ui.screens.CalculatorScreen
 import com.rapiflete.delivery.ui.screens.CouriersScreen
 import com.rapiflete.delivery.ui.screens.HistoryScreen
 import com.rapiflete.delivery.ui.screens.SettingsScreen
+import com.rapiflete.delivery.ui.screens.TokenLoginScreen
 import com.rapiflete.delivery.ui.theme.ColorShopSurface
 import com.rapiflete.delivery.ui.theme.RapiFleteTheme
 import com.rapiflete.delivery.viewmodel.DeliveryViewModel
@@ -36,17 +39,23 @@ import com.rapiflete.delivery.viewmodel.DeliveryViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: DeliveryViewModel by viewModels()
+    private val driverViewModel: DriverViewModel by viewModels()
     private var isExternalIntent by mutableStateOf(false)
 
     @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        isExternalIntent = isExternalLocationIntent(intent)
-        handleIncomingShareOrMapIntent(intent)
+        if (!BuildConfig.IS_DRIVER_APP) {
+            isExternalIntent = isExternalLocationIntent(intent)
+            handleIncomingShareOrMapIntent(intent)
+        }
 
         setContent {
             RapiFleteTheme {
+                if (BuildConfig.IS_DRIVER_APP) {
+                    DriverAppScreen(viewModel = driverViewModel)
+                } else {
                 val uiState by viewModel.uiState.collectAsState()
                 val focusManager = LocalFocusManager.current
                 var showSplash by rememberSaveable { mutableStateOf(!isExternalIntent) }
@@ -82,6 +91,17 @@ class MainActivity : ComponentActivity() {
                         isExternalIntent = isExternalIntent,
                         onFinished = { showSplash = false }
                     )
+                } else if (uiState.activeSession == null) {
+                    TokenLoginScreen(
+                        isDriverMode = false,
+                        isCloudConnected = uiState.isCloudConnected,
+                        isLoading = uiState.isAuthLoading,
+                        errorMessage = uiState.authErrorMessage,
+                        onSubmitToken = viewModel::loginWithToken,
+                        onQuickLocalAdmin = if (!uiState.isCloudConnected) {
+                            { viewModel.loginWithToken("1001") }
+                        } else null
+                    )
                 } else {
                     Scaffold(
                         modifier = Modifier
@@ -102,6 +122,8 @@ class MainActivity : ComponentActivity() {
                                     onUpdateCourierVisibility = viewModel::updateCourierVisibilityFlags,
                                     onUpdateCourier = viewModel::updateCourier,
                                     onDeleteCourier = viewModel::deleteCourier,
+                                    onRegenerateToken = viewModel::regenerateCourierToken,
+                                    onToggleTokenActive = viewModel::toggleCourierTokenActive,
                                     onBack = { currentTab = 2 }
                                 )
                             } else {
@@ -151,6 +173,11 @@ class MainActivity : ComponentActivity() {
                                             onSelectPaymentMethod = viewModel::selectPaymentMethod,
                                             onSelectTransferBank = viewModel::selectTransferBank,
                                             onSetPaymentPendingOnDelivery = viewModel::setPaymentPendingOnDelivery,
+                                            onEnablePaymentBlocks = viewModel::enablePaymentBlocksMode,
+                                            onDisablePaymentBlocks = viewModel::disablePaymentBlocksMode,
+                                            onAddPaymentLine = viewModel::addPaymentLine,
+                                            onUpdatePaymentLine = viewModel::updatePaymentLine,
+                                            onRemovePaymentLine = viewModel::removePaymentLine,
                                             onSaveToHistory = viewModel::saveCurrentQuoteToHistory,
                                             onClearQuoteAndInputs = viewModel::clearCurrentQuoteAndInputs,
                                             onDismissErrorMessage = viewModel::dismissErrorMessage,
@@ -174,6 +201,7 @@ class MainActivity : ComponentActivity() {
                                             onDeleteRecord = viewModel::deleteHistoryRecord,
                                             onUpdateOrderStatus = viewModel::updateOrderStatus,
                                             onToggleDriverPaid = viewModel::toggleDriverPaymentStatus,
+                                            onAddOrderComment = viewModel::addStoreCommentToOrder,
                                             onNavigateToQuote = { currentTab = 0 },
                                             onClearAll = viewModel::clearAllHistory
                                         )
@@ -199,13 +227,22 @@ class MainActivity : ComponentActivity() {
                                             onApplyManualSurchargeAmount = { amount ->
                                                 viewModel.setManualExtraValue(amount)
                                                 currentTab = 0
-                                            }
+                                            },
+                                            activeSession = uiState.activeSession,
+                                            staffMembers = uiState.staffMembers,
+                                            isCloudConnected = uiState.isCloudConnected,
+                                            onLogout = viewModel::logout,
+                                            onAddStaffMember = viewModel::addStaffMember,
+                                            onRegenerateStaffToken = viewModel::regenerateStaffToken,
+                                            onToggleStaffActive = viewModel::toggleStaffActive,
+                                            onDeleteStaffMember = viewModel::deleteStaffMember
                                         )
                                     }
                                 }
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -214,10 +251,12 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (isExternalLocationIntent(intent)) {
-            isExternalIntent = true
+        if (!BuildConfig.IS_DRIVER_APP) {
+            if (isExternalLocationIntent(intent)) {
+                isExternalIntent = true
+            }
+            handleIncomingShareOrMapIntent(intent)
         }
-        handleIncomingShareOrMapIntent(intent)
     }
 
     private fun isExternalLocationIntent(intent: Intent?): Boolean {

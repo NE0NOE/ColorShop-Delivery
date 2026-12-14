@@ -258,6 +258,298 @@ enum class TransferBankType(val displayName: String) {
     FICOHSA("Ficohsa")
 }
 
+enum class PaymentLineMethod(val label: String, val emoji: String) {
+    CASH("Efectivo", "💵"),
+    TRANSFER("Transferencia", "🏦"),
+    POS("POS / Tarjeta", "💳")
+}
+
+enum class LineCurrency(val symbol: String, val code: String) {
+    NIO("C$", "NIO"),
+    USD("$", "USD")
+}
+
+data class PaymentLine(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val method: PaymentLineMethod = PaymentLineMethod.CASH,
+    val currency: LineCurrency = LineCurrency.NIO,
+    val amountInLineCurrency: Double = 0.0,
+    val bank: TransferBankType = TransferBankType.BAC,
+    val isPendingOnDelivery: Boolean = false,
+    val cashTenderedInLineCurrency: Double = 0.0,
+    val changeProvider: ChangeProvider = ChangeProvider.NONE
+) {
+    fun amountInBase(baseCurrencySymbol: String = "C$", exchangeRate: Double = 36.60): Double {
+        val safeRate = if (exchangeRate > 0.0) exchangeRate else 36.60
+        val isBaseUsd = baseCurrencySymbol.trim() == "$"
+        val amt = amountInLineCurrency.coerceAtLeast(0.0)
+        return roundToCents(
+            when {
+                isBaseUsd && currency == LineCurrency.USD -> amt
+                isBaseUsd && currency == LineCurrency.NIO -> amt / safeRate
+                !isBaseUsd && currency == LineCurrency.NIO -> amt
+                else -> amt * safeRate
+            }
+        )
+    }
+
+    fun tenderedInBase(baseCurrencySymbol: String = "C$", exchangeRate: Double = 36.60): Double {
+        val safeRate = if (exchangeRate > 0.0) exchangeRate else 36.60
+        val isBaseUsd = baseCurrencySymbol.trim() == "$"
+        val amt = cashTenderedInLineCurrency.coerceAtLeast(0.0)
+        return roundToCents(
+            when {
+                isBaseUsd && currency == LineCurrency.USD -> amt
+                isBaseUsd && currency == LineCurrency.NIO -> amt / safeRate
+                !isBaseUsd && currency == LineCurrency.NIO -> amt
+                else -> amt * safeRate
+            }
+        )
+    }
+}
+
+data class PaymentLinesSummary(
+    val grandTotal: Double,
+    val totalAppliedBase: Double,
+    val remainingBase: Double,
+    val remainingUsd: Double,
+    val overpaidBase: Double,
+    val isBalanced: Boolean,
+    val totalTransferBase: Double,
+    val totalPosBase: Double,
+    val totalCashToCollectBase: Double,
+    val totalCashNioHeld: Double,
+    val totalCashUsdHeld: Double,
+    val totalChangeDueBase: Double,
+    val totalStoreChangeAdvanceBase: Double,
+    val driverSelfChangeInNio: Double,
+    val driverCashRetained: Double,
+    val storeCashOwedByDriver: Double,
+    val driverPendingFromStore: Double,
+    val isDriverFullyPaidByCash: Boolean,
+    val derivedPaymentMethod: PaymentMethodType,
+    val derivedCashCurrency: CashPaymentCurrency,
+    val primaryBank: TransferBankType,
+    val hasPendingOnDelivery: Boolean,
+    val lines: List<PaymentLine>,
+    val exchangeRate: Double
+) {
+    fun formatHumanSummary(baseCurrencySymbol: String = "C$"): String {
+        if (lines.isEmpty()) return "Sin bloques de pago"
+        return lines.joinToString(" + ") { line ->
+            val cleanAmt = if (kotlin.math.abs(line.amountInLineCurrency - line.amountInLineCurrency.toInt()) < 0.01) {
+                line.amountInLineCurrency.toInt().toString()
+            } else {
+                String.format(Locale.US, "%.2f", line.amountInLineCurrency)
+            }
+            val eqBase = if ((baseCurrencySymbol.trim() != "$" && line.currency == LineCurrency.USD) ||
+                (baseCurrencySymbol.trim() == "$" && line.currency == LineCurrency.NIO)
+            ) {
+                " (≈$baseCurrencySymbol${line.amountInBase(baseCurrencySymbol, exchangeRate).toInt()})"
+            } else ""
+            when (line.method) {
+                PaymentLineMethod.CASH -> {
+                    val changeSuffix = if (line.cashTenderedInLineCurrency > line.amountInLineCurrency + 0.009) {
+                        val tenderedBase = line.tenderedInBase(baseCurrencySymbol, exchangeRate)
+                        val amtBase = line.amountInBase(baseCurrencySymbol, exchangeRate)
+                        val chg = roundToCents((tenderedBase - amtBase).coerceAtLeast(0.0))
+                        val tag = if (line.changeProvider == ChangeProvider.DRIVER) "Motorizado" else "Tienda"
+                        " · Cambio $baseCurrencySymbol${String.format(Locale.US, "%.2f", chg)} ($tag)"
+                    } else ""
+                    "Efectivo ${line.currency.symbol}$cleanAmt$eqBase$changeSuffix"
+                }
+                PaymentLineMethod.TRANSFER -> {
+                    val pendingTag = if (line.isPendingOnDelivery) " [Al recibir]" else ""
+                    "Transf. ${line.bank.displayName} ${line.currency.symbol}$cleanAmt$eqBase$pendingTag"
+                }
+                PaymentLineMethod.POS -> {
+                    val pendingTag = if (line.isPendingOnDelivery) " [POS al entregar]" else ""
+                    "POS ${line.currency.symbol}$cleanAmt$eqBase$pendingTag"
+                }
+            }
+        }
+    }
+}
+
+fun calculatePaymentLinesSummary(
+    lines: List<PaymentLine>,
+    productAmount: Double,
+    deliveryFee: Double,
+    baseCurrencySymbol: String = "C$",
+    exchangeRate: Double = 36.60
+): PaymentLinesSummary {
+    val safeRate = if (exchangeRate > 0.0) exchangeRate else 36.60
+    val safeProduct = productAmount.coerceAtLeast(0.0)
+    val safeFee = deliveryFee.coerceAtLeast(0.0)
+    val grandTotal = roundToCents(safeProduct + safeFee)
+    val isBaseUsd = baseCurrencySymbol.trim() == "$"
+
+    var totalAppliedBase = 0.0
+    var totalTransferBase = 0.0
+    var totalPosBase = 0.0
+    var totalCashToCollectBase = 0.0
+    var rawNioHeld = 0.0
+    var rawUsdHeld = 0.0
+    var totalChangeDueBase = 0.0
+    var totalStoreChangeAdvanceBase = 0.0
+    var driverSelfChangeInNio = 0.0
+    var hasPending = false
+    var primaryBank = TransferBankType.BAC
+    var foundBank = false
+    var hasCashNio = false
+    var hasCashUsd = false
+
+    lines.forEach { line ->
+        val amtBase = line.amountInBase(baseCurrencySymbol, safeRate)
+        totalAppliedBase = roundToCents(totalAppliedBase + amtBase)
+        if (line.isPendingOnDelivery) hasPending = true
+
+        when (line.method) {
+            PaymentLineMethod.TRANSFER -> {
+                totalTransferBase = roundToCents(totalTransferBase + amtBase)
+                if (!foundBank) {
+                    primaryBank = line.bank
+                    foundBank = true
+                }
+            }
+            PaymentLineMethod.POS -> {
+                totalPosBase = roundToCents(totalPosBase + amtBase)
+            }
+            PaymentLineMethod.CASH -> {
+                totalCashToCollectBase = roundToCents(totalCashToCollectBase + amtBase)
+                val effectiveReceivedInLine = maxOf(
+                    line.amountInLineCurrency.coerceAtLeast(0.0),
+                    line.cashTenderedInLineCurrency.coerceAtLeast(0.0)
+                )
+                if (line.currency == LineCurrency.NIO) {
+                    hasCashNio = true
+                    rawNioHeld = roundToCents(rawNioHeld + effectiveReceivedInLine)
+                } else {
+                    hasCashUsd = true
+                    rawUsdHeld = roundToCents(rawUsdHeld + effectiveReceivedInLine)
+                }
+
+                if (line.cashTenderedInLineCurrency > line.amountInLineCurrency + 0.009) {
+                    val tenderedBase = line.tenderedInBase(baseCurrencySymbol, safeRate)
+                    val chgBase = roundToCents((tenderedBase - amtBase).coerceAtLeast(0.0))
+                    if (chgBase > 0.009) {
+                        totalChangeDueBase = roundToCents(totalChangeDueBase + chgBase)
+                        val effProvider = if (line.changeProvider == ChangeProvider.NONE) {
+                            ChangeProvider.STORE
+                        } else {
+                            line.changeProvider
+                        }
+                        if (effProvider == ChangeProvider.STORE) {
+                            totalStoreChangeAdvanceBase = roundToCents(totalStoreChangeAdvanceBase + chgBase)
+                        } else if (effProvider == ChangeProvider.DRIVER && !isBaseUsd) {
+                            driverSelfChangeInNio = roundToCents(driverSelfChangeInNio + chgBase)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val netNioHeld = roundToCents((rawNioHeld - driverSelfChangeInNio).coerceAtLeast(0.0))
+    val netUsdHeld = roundToCents(rawUsdHeld)
+
+    val diff = roundToCents(grandTotal - totalAppliedBase)
+    val remainingBase = if (diff > 0.009) diff else 0.0
+    val overpaidBase = if (diff < -0.009) -diff else 0.0
+    val remainingUsd = if (isBaseUsd) remainingBase else roundToCents(remainingBase / safeRate)
+    val isBalanced = kotlin.math.abs(diff) <= 0.50
+
+    val totalCashAvailableToDriver = roundToCents(totalCashToCollectBase + totalStoreChangeAdvanceBase)
+    val driverCashRetained = roundToCents(minOf(totalCashAvailableToDriver, safeFee))
+    val storeCashOwedByDriver = roundToCents((totalCashAvailableToDriver - driverCashRetained).coerceAtLeast(0.0))
+    val driverPendingFromStore = roundToCents((safeFee - driverCashRetained).coerceAtLeast(0.0))
+
+    val hasCash = totalCashToCollectBase > 0.009
+    val hasTransfer = totalTransferBase > 0.009
+    val hasPos = totalPosBase > 0.009
+
+    val derivedMethod = when {
+        hasCash && (hasTransfer || hasPos) -> PaymentMethodType.MIXED
+        hasTransfer && hasPos -> PaymentMethodType.MIXED
+        hasTransfer -> PaymentMethodType.TRANSFER
+        hasPos -> PaymentMethodType.POS
+        else -> PaymentMethodType.CASH
+    }
+
+    val derivedCashCurrency = when {
+        hasCashNio && hasCashUsd -> CashPaymentCurrency.MIXED_NIO_USD
+        hasCashUsd -> CashPaymentCurrency.USD
+        else -> CashPaymentCurrency.NIO
+    }
+
+    return PaymentLinesSummary(
+        grandTotal = grandTotal,
+        totalAppliedBase = totalAppliedBase,
+        remainingBase = remainingBase,
+        remainingUsd = remainingUsd,
+        overpaidBase = overpaidBase,
+        isBalanced = isBalanced,
+        totalTransferBase = totalTransferBase,
+        totalPosBase = totalPosBase,
+        totalCashToCollectBase = totalCashToCollectBase,
+        totalCashNioHeld = netNioHeld,
+        totalCashUsdHeld = netUsdHeld,
+        totalChangeDueBase = totalChangeDueBase,
+        totalStoreChangeAdvanceBase = totalStoreChangeAdvanceBase,
+        driverSelfChangeInNio = driverSelfChangeInNio,
+        driverCashRetained = driverCashRetained,
+        storeCashOwedByDriver = storeCashOwedByDriver,
+        driverPendingFromStore = driverPendingFromStore,
+        isDriverFullyPaidByCash = driverPendingFromStore <= 0.009,
+        derivedPaymentMethod = derivedMethod,
+        derivedCashCurrency = derivedCashCurrency,
+        primaryBank = primaryBank,
+        hasPendingOnDelivery = hasPending,
+        lines = lines,
+        exchangeRate = safeRate
+    )
+}
+
+enum class UserRole(val label: String) {
+    ADMIN("Administrador"),
+    DISPATCHER("Tienda"),
+    COURIER("Motorizado")
+}
+
+data class StaffMember(
+    val id: String,
+    val name: String,
+    val role: UserRole = UserRole.DISPATCHER,
+    val accessToken: String,
+    val active: Boolean = true
+)
+
+data class ActiveSession(
+    val userId: String,
+    val displayName: String,
+    val role: UserRole,
+    val accessToken: String,
+    val courierId: String = "",
+    val isCloudLinked: Boolean = false
+)
+
+data class OrderComment(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val authorName: String = "",
+    val authorRole: String = "",
+    val message: String = "",
+    val timestamp: String = "",
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+fun generateRandomAccessToken(existingTokens: Set<String> = emptySet()): String {
+    repeat(50) {
+        val candidate = (1000..9999).random().toString()
+        if (candidate !in existingTokens) return candidate
+    }
+    return ((100000..999999).random()).toString()
+}
+
 data class CourierDriver(
     val id: String,
     val name: String,
@@ -273,7 +565,9 @@ data class CourierDriver(
     val status: CourierStatus = CourierStatus.AVAILABLE,
     val statusDetail: String = "Disponible en tienda matriz",
     val includeNameInCustomerMessage: Boolean = true,
-    val includePhoneInCustomerMessage: Boolean = true
+    val includePhoneInCustomerMessage: Boolean = true,
+    val accessToken: String = "",
+    val tokenActive: Boolean = true
 )
 
 data class SpecialZoneRule(
@@ -488,13 +782,34 @@ data class SavedQuoteRecord(
     val changeAmount: Double = 0.0,
     val storeChangeAdvance: Double = 0.0,
     val cashPaidNioAmount: Double = 0.0,
-    val cashPaidUsdAmount: Double = 0.0
+    val cashPaidUsdAmount: Double = 0.0,
+    val courierId: String = "",
+    val paymentLines: List<PaymentLine> = emptyList(),
+    val createdByUserId: String = "",
+    val createdByName: String = "",
+    val updatedByName: String = "",
+    val updatedAtMillis: Long = 0L,
+    val deliveredAt: String = "",
+    val driverComments: List<OrderComment> = emptyList()
 ) {
+    private val linesSummaryOrNull: PaymentLinesSummary?
+        get() = if (paymentLines.isNotEmpty()) {
+            calculatePaymentLinesSummary(
+                lines = paymentLines,
+                productAmount = productAmount,
+                deliveryFee = deliveryFee,
+                baseCurrencySymbol = currencySymbol,
+                exchangeRate = exchangeRateUsed
+            )
+        } else null
+
     val effectiveStoreChangeAdvance: Double
-        get() = if (changeProvider == ChangeProvider.STORE && storeChangeAdvance > 0.009) storeChangeAdvance else 0.0
+        get() = linesSummaryOrNull?.totalStoreChangeAdvanceBase
+            ?: if (changeProvider == ChangeProvider.STORE && storeChangeAdvance > 0.009) storeChangeAdvance else 0.0
 
     val effectiveCashPaidNio: Double
         get() {
+            linesSummaryOrNull?.let { return it.totalCashNioHeld }
             if (paymentMethod != PaymentMethodType.CASH && paymentMethod != PaymentMethodType.MIXED) return 0.0
             return when (cashPaidCurrency) {
                 CashPaymentCurrency.MIXED_NIO_USD -> roundToCents(cashPaidNioAmount.coerceAtLeast(0.0))
@@ -510,6 +825,7 @@ data class SavedQuoteRecord(
 
     val effectiveCashPaidUsd: Double
         get() {
+            linesSummaryOrNull?.let { return it.totalCashUsdHeld }
             if (paymentMethod != PaymentMethodType.CASH && paymentMethod != PaymentMethodType.MIXED) return 0.0
             return when (cashPaidCurrency) {
                 CashPaymentCurrency.MIXED_NIO_USD -> roundToCents(cashPaidUsdAmount.coerceAtLeast(0.0))
@@ -525,61 +841,69 @@ data class SavedQuoteRecord(
         }
 
     val driverSelfChangeInNio: Double
-        get() = if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) &&
-            changeProvider == ChangeProvider.DRIVER &&
-            changeAmount > 0.009 &&
-            currencySymbol.trim() != "$"
-        ) {
-            roundToCents(changeAmount)
-        } else 0.0
+        get() {
+            linesSummaryOrNull?.let { return it.driverSelfChangeInNio }
+            return if ((paymentMethod == PaymentMethodType.CASH || paymentMethod == PaymentMethodType.MIXED) &&
+                changeProvider == ChangeProvider.DRIVER &&
+                changeAmount > 0.009 &&
+                currencySymbol.trim() != "$"
+            ) {
+                roundToCents(changeAmount)
+            } else 0.0
+        }
 
     val driverNetNioHeld: Double
-        get() = roundToCents(effectiveCashPaidNio - driverSelfChangeInNio)
+        get() = linesSummaryOrNull?.totalCashNioHeld ?: roundToCents(effectiveCashPaidNio - driverSelfChangeInNio)
 
     val driverNetUsdHeld: Double
-        get() = roundToCents(effectiveCashPaidUsd)
+        get() = linesSummaryOrNull?.totalCashUsdHeld ?: roundToCents(effectiveCashPaidUsd)
 
     val effectiveTransferAmount: Double
-        get() = when (paymentMethod) {
-            PaymentMethodType.MIXED -> partialTransferAmount.coerceIn(0.0, totalAmount.coerceAtLeast(0.0))
-            PaymentMethodType.TRANSFER, PaymentMethodType.POS -> totalAmount.coerceAtLeast(0.0)
-            PaymentMethodType.CASH -> 0.0
-        }
+        get() = linesSummaryOrNull?.let { roundToCents(it.totalTransferBase + it.totalPosBase) }
+            ?: when (paymentMethod) {
+                PaymentMethodType.MIXED -> partialTransferAmount.coerceIn(0.0, totalAmount.coerceAtLeast(0.0))
+                PaymentMethodType.TRANSFER, PaymentMethodType.POS -> totalAmount.coerceAtLeast(0.0)
+                PaymentMethodType.CASH -> 0.0
+            }
 
     val effectiveCashToCollect: Double
-        get() = when (paymentMethod) {
-            PaymentMethodType.MIXED -> {
-                if (partialCashAmount > 0.0 && partialTransferAmount <= 0.0) {
-                    partialCashAmount.coerceIn(0.0, totalAmount.coerceAtLeast(0.0))
-                } else {
-                    (totalAmount.coerceAtLeast(0.0) - effectiveTransferAmount).coerceAtLeast(0.0)
+        get() = linesSummaryOrNull?.totalCashToCollectBase
+            ?: when (paymentMethod) {
+                PaymentMethodType.MIXED -> {
+                    if (partialCashAmount > 0.0 && partialTransferAmount <= 0.0) {
+                        partialCashAmount.coerceIn(0.0, totalAmount.coerceAtLeast(0.0))
+                    } else {
+                        (totalAmount.coerceAtLeast(0.0) - effectiveTransferAmount).coerceAtLeast(0.0)
+                    }
                 }
+                PaymentMethodType.CASH -> totalAmount.coerceAtLeast(0.0)
+                PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
             }
-            PaymentMethodType.CASH -> totalAmount.coerceAtLeast(0.0)
-            PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
-        }
 
     val driverCashRetained: Double
-        get() = when (paymentMethod) {
-            PaymentMethodType.CASH, PaymentMethodType.MIXED -> roundToCents(
-                minOf(effectiveCashToCollect + effectiveStoreChangeAdvance, deliveryFee.coerceAtLeast(0.0))
-            )
-            PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
-        }
+        get() = linesSummaryOrNull?.driverCashRetained
+            ?: when (paymentMethod) {
+                PaymentMethodType.CASH, PaymentMethodType.MIXED -> roundToCents(
+                    minOf(effectiveCashToCollect + effectiveStoreChangeAdvance, deliveryFee.coerceAtLeast(0.0))
+                )
+                PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
+            }
 
     val driverPendingFromStore: Double
-        get() = when (paymentMethod) {
-            PaymentMethodType.CASH -> 0.0
-            PaymentMethodType.TRANSFER, PaymentMethodType.POS -> deliveryFee.coerceAtLeast(0.0)
-            PaymentMethodType.MIXED -> roundToCents((deliveryFee.coerceAtLeast(0.0) - driverCashRetained).coerceAtLeast(0.0))
-        }
+        get() = linesSummaryOrNull?.driverPendingFromStore
+            ?: when (paymentMethod) {
+                PaymentMethodType.CASH -> 0.0
+                PaymentMethodType.TRANSFER, PaymentMethodType.POS -> deliveryFee.coerceAtLeast(0.0)
+                PaymentMethodType.MIXED -> roundToCents((deliveryFee.coerceAtLeast(0.0) - driverCashRetained).coerceAtLeast(0.0))
+            }
 
     val storeCashOwedByDriver: Double
-        get() = when (paymentMethod) {
-            PaymentMethodType.CASH -> roundToCents(productAmount.coerceAtLeast(0.0) + effectiveStoreChangeAdvance)
-            PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
-            PaymentMethodType.MIXED -> roundToCents(((effectiveCashToCollect + effectiveStoreChangeAdvance) - driverCashRetained).coerceAtLeast(0.0))
-        }
+        get() = linesSummaryOrNull?.storeCashOwedByDriver
+            ?: when (paymentMethod) {
+                PaymentMethodType.CASH -> roundToCents(productAmount.coerceAtLeast(0.0) + effectiveStoreChangeAdvance)
+                PaymentMethodType.TRANSFER, PaymentMethodType.POS -> 0.0
+                PaymentMethodType.MIXED -> roundToCents(((effectiveCashToCollect + effectiveStoreChangeAdvance) - driverCashRetained).coerceAtLeast(0.0))
+            }
 }
 
 data class CourierCashCurrencySummary(
@@ -599,7 +923,9 @@ fun calculateCourierCashCurrencySummary(
     val safeFallbackRate = if (fallbackExchangeRate > 0.0) fallbackExchangeRate else 36.60
     val cashRecords = records.filter {
         it.orderStatus != OrderStatus.CANCELADO &&
-            (it.paymentMethod == PaymentMethodType.CASH || it.paymentMethod == PaymentMethodType.MIXED)
+            (it.paymentMethod == PaymentMethodType.CASH ||
+                it.paymentMethod == PaymentMethodType.MIXED ||
+                it.paymentLines.any { line -> line.method == PaymentLineMethod.CASH })
     }
     val totalNio = roundToCents(cashRecords.sumOf { it.driverNetNioHeld })
     val totalUsd = roundToCents(cashRecords.sumOf { it.driverNetUsdHeld })

@@ -122,15 +122,18 @@ import com.rapiflete.delivery.model.CourierDriver
 import com.rapiflete.delivery.model.DistanceCalculationMode
 import com.rapiflete.delivery.model.GeoCoordinate
 import com.rapiflete.delivery.model.OrderStatus
+import com.rapiflete.delivery.model.PaymentLine
 import com.rapiflete.delivery.model.PaymentMethodType
 import com.rapiflete.delivery.model.ShareOutputFormat
 import com.rapiflete.delivery.model.SpecialZoneRule
 import com.rapiflete.delivery.model.TransferBankType
 import com.rapiflete.delivery.model.calculateCashChange
 import com.rapiflete.delivery.model.calculateMixedPaymentSettlement
+import com.rapiflete.delivery.model.calculatePaymentLinesSummary
 import com.rapiflete.delivery.ui.components.ColorShopButterflyLogo
 import com.rapiflete.delivery.ui.components.ColorShopTopBar
 import com.rapiflete.delivery.ui.components.DeliveryOsmMapView
+import com.rapiflete.delivery.ui.components.PaymentBlocksEditor
 import com.rapiflete.delivery.ui.theme.ColorShopDeepPlum
 import com.rapiflete.delivery.ui.theme.ColorShopMagenta
 import com.rapiflete.delivery.ui.theme.ColorShopMutedPlum
@@ -189,6 +192,11 @@ fun CalculatorScreen(
     onSelectPaymentMethod: (PaymentMethodType) -> Unit,
     onSelectTransferBank: (TransferBankType) -> Unit,
     onSetPaymentPendingOnDelivery: (Boolean) -> Unit = {},
+    onEnablePaymentBlocks: () -> Unit = {},
+    onDisablePaymentBlocks: () -> Unit = {},
+    onAddPaymentLine: (Boolean) -> Unit = {},
+    onUpdatePaymentLine: (PaymentLine) -> Unit = {},
+    onRemovePaymentLine: (String) -> Unit = {},
     onSaveToHistory: () -> Unit,
     onClearQuoteAndInputs: () -> Unit = {},
     onDismissErrorMessage: () -> Unit = {},
@@ -238,6 +246,38 @@ fun CalculatorScreen(
     }
     val grandTotalFormatted = String.format(Locale.US, "%s %.2f", cur, grandTotal)
 
+    val blocksSummary = if (quote != null && uiState.usePaymentBlocks && uiState.paymentLines.isNotEmpty()) {
+        calculatePaymentLinesSummary(
+            lines = uiState.paymentLines,
+            productAmount = uiState.productAmount,
+            deliveryFee = quote.effectiveTotal,
+            baseCurrencySymbol = cur,
+            exchangeRate = cfg.usdExchangeRate
+        )
+    } else null
+
+    val effPaymentMethod = blocksSummary?.derivedPaymentMethod ?: uiState.selectedPaymentMethod
+    val effBank = blocksSummary?.primaryBank ?: uiState.selectedTransferBank
+    val effPendingOnDelivery = blocksSummary?.hasPendingOnDelivery ?: uiState.isPaymentPendingOnDelivery
+    val effPartialTransfer = blocksSummary?.let { it.totalTransferBase + it.totalPosBase } ?: uiState.partialTransferAmount
+    val effCashCurrency = blocksSummary?.derivedCashCurrency ?: uiState.cashPaidCurrency
+    val effCashNio = blocksSummary?.totalCashNioHeld ?: uiState.cashPaidNioAmount
+    val effCashUsd = blocksSummary?.totalCashUsdHeld ?: uiState.cashPaidUsdAmount
+    val effCashPaidScalar = if (blocksSummary != null) {
+        when (blocksSummary.derivedCashCurrency) {
+            CashPaymentCurrency.USD -> blocksSummary.totalCashUsdHeld
+            CashPaymentCurrency.NIO -> blocksSummary.totalCashNioHeld
+            CashPaymentCurrency.MIXED_NIO_USD -> blocksSummary.totalCashNioHeld + blocksSummary.totalCashUsdHeld * cfg.usdExchangeRate
+        }
+    } else uiState.cashPaidAmount
+    val effChangeProvider = if (blocksSummary != null) {
+        when {
+            blocksSummary.totalStoreChangeAdvanceBase > 0.009 -> ChangeProvider.STORE
+            blocksSummary.driverSelfChangeInNio > 0.009 -> ChangeProvider.DRIVER
+            else -> ChangeProvider.NONE
+        }
+    } else uiState.changeProvider
+
     val executeDispatch: (Boolean) -> Unit = { saveToHistory ->
         if (quote != null && dest != null) {
             val receiptCode = "#${uiState.currentReceiptCode}"
@@ -245,26 +285,32 @@ fun CalculatorScreen(
                 onSaveToHistory()
                 Toast.makeText(context, "✅ Pedido guardado en historial (En Ruta)", Toast.LENGTH_SHORT).show()
             }
+            val dispatchComments = if (blocksSummary != null) {
+                val base = uiState.orderComments.trim()
+                val blockLine = "Pagos: ${blocksSummary.formatHumanSummary(cur)}"
+                if (base.isBlank()) blockLine else "$base | $blockLine"
+            } else uiState.orderComments
+
             val dispatchText = RoutingAndFareCalculator.buildDriverWhatsAppDispatch(
                 config = cfg,
                 destination = dest,
                 quote = quote,
                 customerNote = uiState.customerNote,
                 customerPhone = uiState.customerPhone,
-                orderComments = uiState.orderComments,
+                orderComments = dispatchComments,
                 approximateDeliveryTime = uiState.approximateDeliveryTime,
                 productAmount = uiState.productAmount,
-                paymentMethod = uiState.selectedPaymentMethod,
-                transferBank = uiState.selectedTransferBank,
+                paymentMethod = effPaymentMethod,
+                transferBank = effBank,
                 courier = uiState.selectedCourier,
-                isPaymentPendingOnDelivery = uiState.isPaymentPendingOnDelivery,
+                isPaymentPendingOnDelivery = effPendingOnDelivery,
                 receiptCode = receiptCode,
-                partialTransferAmount = uiState.partialTransferAmount,
-                cashPaidAmount = uiState.cashPaidAmount,
-                cashPaidCurrency = uiState.cashPaidCurrency,
-                changeProvider = uiState.changeProvider,
-                cashPaidNioAmount = uiState.cashPaidNioAmount,
-                cashPaidUsdAmount = uiState.cashPaidUsdAmount
+                partialTransferAmount = effPartialTransfer,
+                cashPaidAmount = effCashPaidScalar,
+                cashPaidCurrency = effCashCurrency,
+                changeProvider = effChangeProvider,
+                cashPaidNioAmount = effCashNio,
+                cashPaidUsdAmount = effCashUsd
             )
             copyToClipboard(context, "Despacho ColorShop", dispatchText)
             if (cfg.defaultShareFormat == ShareOutputFormat.IMAGE_RECEIPT) {
@@ -274,22 +320,22 @@ fun CalculatorScreen(
                     quote = quote,
                     customerNote = uiState.customerNote,
                     customerPhone = uiState.customerPhone,
-                    orderComments = uiState.orderComments,
+                    orderComments = dispatchComments,
                     approximateDeliveryTime = uiState.approximateDeliveryTime,
                     courier = uiState.selectedCourier,
-                    paymentMethod = uiState.selectedPaymentMethod,
-                    transferBank = uiState.selectedTransferBank,
+                    paymentMethod = effPaymentMethod,
+                    transferBank = effBank,
                     productAmount = uiState.productAmount,
                     orderStatus = OrderStatus.EN_RUTA,
-                    isPaymentPendingOnDelivery = uiState.isPaymentPendingOnDelivery,
+                    isPaymentPendingOnDelivery = effPendingOnDelivery,
                     customTemplate = cfg.driverDispatchTemplate,
                     dispatchNumber = receiptCode,
-                    partialTransferAmount = uiState.partialTransferAmount,
-                    cashPaidAmount = uiState.cashPaidAmount,
-                    cashPaidCurrency = uiState.cashPaidCurrency,
-                    changeProvider = uiState.changeProvider,
-                    cashPaidNioAmount = uiState.cashPaidNioAmount,
-                    cashPaidUsdAmount = uiState.cashPaidUsdAmount
+                    partialTransferAmount = effPartialTransfer,
+                    cashPaidAmount = effCashPaidScalar,
+                    cashPaidCurrency = effCashCurrency,
+                    changeProvider = effChangeProvider,
+                    cashPaidNioAmount = effCashNio,
+                    cashPaidUsdAmount = effCashUsd
                 )
                 val imageUri = ReceiptImageGenerator.saveBitmapToShareCache(
                     context,
@@ -1447,59 +1493,85 @@ fun CalculatorScreen(
                                         color = ColorShopDeepPlum
                                     )
                                     Text(
-                                        text = uiState.selectedPaymentMethod.badgeLabel,
+                                        text = if (blocksSummary != null) "Bloques (${uiState.paymentLines.size})" else uiState.selectedPaymentMethod.badgeLabel,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = ColorShopPrimary
                                     )
                                 }
 
-                                // Chips: Efectivo, Transferencia, POS Tarjeta, Mixto / Parcial en 2 filas limpias
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    val entries = PaymentMethodType.entries
-                                    Row(
+                                if (uiState.usePaymentBlocks && blocksSummary != null) {
+                                    PaymentBlocksEditor(
+                                        lines = uiState.paymentLines,
+                                        summary = blocksSummary,
+                                        baseCurrencySymbol = cur,
+                                        exchangeRate = cfg.usdExchangeRate,
+                                        onAddLine = onAddPaymentLine,
+                                        onUpdateLine = onUpdatePaymentLine,
+                                        onRemoveLine = onRemovePaymentLine,
+                                        onExitBlocksMode = onDisablePaymentBlocks
+                                    )
+                                } else {
+                                    // Chips: Efectivo, Transferencia, POS Tarjeta, Mixto / Parcial en 2 filas limpias
+                                    Column(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        entries.take(2).forEach { method ->
-                                            val isSelected = uiState.selectedPaymentMethod == method
-                                            FilterChip(
-                                                selected = isSelected,
-                                                onClick = { onSelectPaymentMethod(method) },
-                                                label = { Text(method.badgeLabel, fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                                                modifier = Modifier.weight(1f),
-                                                colors = FilterChipDefaults.filterChipColors(
-                                                    selectedContainerColor = ColorShopMagenta,
-                                                    selectedLabelColor = Color.White
+                                        val entries = PaymentMethodType.entries
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            entries.take(2).forEach { method ->
+                                                val isSelected = uiState.selectedPaymentMethod == method
+                                                FilterChip(
+                                                    selected = isSelected,
+                                                    onClick = { onSelectPaymentMethod(method) },
+                                                    label = { Text(method.badgeLabel, fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                                    modifier = Modifier.weight(1f),
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = ColorShopMagenta,
+                                                        selectedLabelColor = Color.White
+                                                    )
                                                 )
-                                            )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            entries.drop(2).forEach { method ->
+                                                val isSelected = uiState.selectedPaymentMethod == method
+                                                FilterChip(
+                                                    selected = isSelected,
+                                                    onClick = { onSelectPaymentMethod(method) },
+                                                    label = { Text(method.badgeLabel, fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                                    modifier = Modifier.weight(1f),
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = ColorShopMagenta,
+                                                        selectedLabelColor = Color.White
+                                                    )
+                                                )
+                                            }
                                         }
                                     }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+
+                                    // Botón discreto para activar cualquier permutación por bloques
+                                    TextButton(
+                                        onClick = onEnablePaymentBlocks,
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        entries.drop(2).forEach { method ->
-                                            val isSelected = uiState.selectedPaymentMethod == method
-                                            FilterChip(
-                                                selected = isSelected,
-                                                onClick = { onSelectPaymentMethod(method) },
-                                                label = { Text(method.badgeLabel, fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                                                modifier = Modifier.weight(1f),
-                                                colors = FilterChipDefaults.filterChipColors(
-                                                    selectedContainerColor = ColorShopMagenta,
-                                                    selectedLabelColor = Color.White
-                                                )
-                                            )
-                                        }
+                                        Text(
+                                            text = "➕ Combinar pagos (bloques C$ / $ / Transf. / POS)",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = ColorShopPrimary
+                                        )
                                     }
                                 }
 
-                                // Si es Transferencia o Pago Mixto, mostrar los bancos (BAC, Lafise, Banpro, Ficohsa)
-                                if (uiState.selectedPaymentMethod == PaymentMethodType.TRANSFER || uiState.selectedPaymentMethod == PaymentMethodType.MIXED) {
+                                // Si es Transferencia o Pago Mixto (en modo simple), mostrar los bancos
+                                if (!uiState.usePaymentBlocks && (uiState.selectedPaymentMethod == PaymentMethodType.TRANSFER || uiState.selectedPaymentMethod == PaymentMethodType.MIXED)) {
                                     HorizontalDivider(color = ColorShopSurfaceHigh.copy(alpha = 0.6f))
                                     Text(
                                         text = "Banco receptor para la transferencia:",
@@ -1561,8 +1633,8 @@ fun CalculatorScreen(
                                     }
                                 }
 
-                                // Si es Pago Mixto, mostrar desglose dedicado (Transferencia + Efectivo)
-                                if (uiState.selectedPaymentMethod == PaymentMethodType.MIXED) {
+                                // Si es Pago Mixto (en modo simple), mostrar desglose dedicado (Transferencia + Efectivo)
+                                if (!uiState.usePaymentBlocks && uiState.selectedPaymentMethod == PaymentMethodType.MIXED) {
                                     HorizontalDivider(color = ColorShopSurfaceHigh.copy(alpha = 0.6f))
                                     Text(
                                         text = "Desglose de Pago Mixto (Transferencia + Efectivo):",
@@ -1700,8 +1772,8 @@ fun CalculatorScreen(
                                     }
                                 }
 
-                                // Si es POS Datáfono
-                                if (uiState.selectedPaymentMethod == PaymentMethodType.POS) {
+                                // Si es POS Datáfono (en modo simple)
+                                if (!uiState.usePaymentBlocks && uiState.selectedPaymentMethod == PaymentMethodType.POS) {
                                     HorizontalDivider(color = ColorShopSurfaceHigh.copy(alpha = 0.6f))
                                     Text(
                                         text = "Cobro con Datáfono POS:",
@@ -1747,7 +1819,7 @@ fun CalculatorScreen(
                                     ).cashToCollect
                                     else -> 0.0
                                 }
-                                if (quote != null && cashToCollectForChange > 0.009 &&
+                                if (!uiState.usePaymentBlocks && quote != null && cashToCollectForChange > 0.009 &&
                                     (uiState.selectedPaymentMethod == PaymentMethodType.CASH || uiState.selectedPaymentMethod == PaymentMethodType.MIXED)
                                 ) {
                                     HorizontalDivider(color = ColorShopSurfaceHigh.copy(alpha = 0.6f))
@@ -2189,23 +2261,36 @@ fun CalculatorScreen(
                             }
                         }
 
-                        // Resumen de liquidación para el conductor según método de pago y banco
+                        // Resumen de liquidación para el conductor según método de pago o bloques
                         if (quote != null) {
-                            val settlementPreview = RoutingAndFareCalculator.buildDriverSettlementNote(
-                                paymentMethod = uiState.selectedPaymentMethod,
-                                transferBank = uiState.selectedTransferBank,
-                                productAmount = uiState.productAmount,
-                                deliveryFee = quote.effectiveTotal,
-                                currencySymbol = cur,
-                                isPaymentPendingOnDelivery = uiState.isPaymentPendingOnDelivery,
-                                partialTransferAmount = uiState.partialTransferAmount,
-                                cashPaidAmount = uiState.cashPaidAmount,
-                                cashPaidCurrency = uiState.cashPaidCurrency,
-                                usdExchangeRate = cfg.usdExchangeRate,
-                                changeProvider = uiState.changeProvider,
-                                cashPaidNioAmount = uiState.cashPaidNioAmount,
-                                cashPaidUsdAmount = uiState.cashPaidUsdAmount
-                            )
+                            val settlementPreview = if (blocksSummary != null) {
+                                buildString {
+                                    append("🧾 Bloques: ${blocksSummary.formatHumanSummary(cur)}\n")
+                                    append("• Retiene envío: ${RoutingAndFareCalculator.formatMoney(blocksSummary.driverCashRetained, cur)}")
+                                    if (blocksSummary.storeCashOwedByDriver > 0.009) {
+                                        append(" · Entrega a tienda: ${RoutingAndFareCalculator.formatMoney(blocksSummary.storeCashOwedByDriver, cur)}")
+                                    }
+                                    if (blocksSummary.driverPendingFromStore > 0.009) {
+                                        append(" · Tienda le debe: ${RoutingAndFareCalculator.formatMoney(blocksSummary.driverPendingFromStore, cur)}")
+                                    }
+                                }
+                            } else {
+                                RoutingAndFareCalculator.buildDriverSettlementNote(
+                                    paymentMethod = uiState.selectedPaymentMethod,
+                                    transferBank = uiState.selectedTransferBank,
+                                    productAmount = uiState.productAmount,
+                                    deliveryFee = quote.effectiveTotal,
+                                    currencySymbol = cur,
+                                    isPaymentPendingOnDelivery = uiState.isPaymentPendingOnDelivery,
+                                    partialTransferAmount = uiState.partialTransferAmount,
+                                    cashPaidAmount = uiState.cashPaidAmount,
+                                    cashPaidCurrency = uiState.cashPaidCurrency,
+                                    usdExchangeRate = cfg.usdExchangeRate,
+                                    changeProvider = uiState.changeProvider,
+                                    cashPaidNioAmount = uiState.cashPaidNioAmount,
+                                    cashPaidUsdAmount = uiState.cashPaidUsdAmount
+                                )
+                            }
                             Surface(
                                 color = ColorShopSurfaceLow.copy(alpha = 0.5f),
                                 shape = RoundedCornerShape(12.dp),
@@ -2424,17 +2509,17 @@ fun CalculatorScreen(
                                 orderComments = uiState.orderComments,
                                 approximateDeliveryTime = uiState.approximateDeliveryTime,
                                 courier = uiState.selectedCourier,
-                                paymentMethod = uiState.selectedPaymentMethod,
-                                transferBank = uiState.selectedTransferBank,
+                                paymentMethod = effPaymentMethod,
+                                transferBank = effBank,
                                 productAmount = uiState.productAmount,
-                                isPaymentPendingOnDelivery = uiState.isPaymentPendingOnDelivery,
+                                isPaymentPendingOnDelivery = effPendingOnDelivery,
                                 receiptCode = receiptCode,
-                                partialTransferAmount = uiState.partialTransferAmount,
-                                cashPaidAmount = uiState.cashPaidAmount,
-                                cashPaidCurrency = uiState.cashPaidCurrency,
-                                changeProvider = uiState.changeProvider,
-                                cashPaidNioAmount = uiState.cashPaidNioAmount,
-                                cashPaidUsdAmount = uiState.cashPaidUsdAmount
+                                partialTransferAmount = effPartialTransfer,
+                                cashPaidAmount = effCashPaidScalar,
+                                cashPaidCurrency = effCashCurrency,
+                                changeProvider = effChangeProvider,
+                                cashPaidNioAmount = effCashNio,
+                                cashPaidUsdAmount = effCashUsd
                             )
                             copyToClipboard(context, "Cotización ColorShop", summary)
                             if (cfg.defaultShareFormat == ShareOutputFormat.IMAGE_RECEIPT) {
@@ -2447,18 +2532,18 @@ fun CalculatorScreen(
                                     orderComments = uiState.orderComments,
                                     approximateDeliveryTime = uiState.approximateDeliveryTime,
                                     courier = uiState.selectedCourier,
-                                    paymentMethod = uiState.selectedPaymentMethod,
-                                    transferBank = uiState.selectedTransferBank,
+                                    paymentMethod = effPaymentMethod,
+                                    transferBank = effBank,
                                     productAmount = uiState.productAmount,
                                     orderStatus = OrderStatus.EN_RUTA,
-                                    isPaymentPendingOnDelivery = uiState.isPaymentPendingOnDelivery,
+                                    isPaymentPendingOnDelivery = effPendingOnDelivery,
                                     customTemplate = cfg.customerMessageTemplate,
                                     receiptNumber = receiptCode,
-                                    partialTransferAmount = uiState.partialTransferAmount,
-                                    cashPaidAmount = uiState.cashPaidAmount,
-                                    cashPaidCurrency = uiState.cashPaidCurrency,
-                                    cashPaidNioAmount = uiState.cashPaidNioAmount,
-                                    cashPaidUsdAmount = uiState.cashPaidUsdAmount
+                                    partialTransferAmount = effPartialTransfer,
+                                    cashPaidAmount = effCashPaidScalar,
+                                    cashPaidCurrency = effCashCurrency,
+                                    cashPaidNioAmount = effCashNio,
+                                    cashPaidUsdAmount = effCashUsd
                                 )
                                 val imageUri = ReceiptImageGenerator.saveBitmapToShareCache(
                                     context,
